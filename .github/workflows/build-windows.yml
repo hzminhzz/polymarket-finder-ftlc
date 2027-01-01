@@ -40,7 +40,7 @@ jobs:
       - name: Install native Windows HTTP/2 + TLS (Schannel) + SQLite3 + Zlib via vcpkg
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "curl[http2,schannel]:x64-windows" sqlite3:x64-windows zlib:x64-windows
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "curl[http2]:x64-windows" sqlite3:x64-windows zlib:x64-windows
 
       - name: Build chadcn SDK (native Qt6 widgets)
         shell: pwsh
