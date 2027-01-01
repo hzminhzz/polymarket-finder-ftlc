@@ -1,0 +1,1282 @@
+// Polymarket Pro Wallet Finder v9.3.2 — 100% Exact Mathematical Parity Engine (C++23 / HTTP/2 Multiplex)
+// Matches Python v9.3.2 Unified Preset:
+//   - All 4 settled statuses (CLOSED, REDEEMABLE, REDEEMABLE_LOST, MERGEABLE) + OPEN with STATUS_PRIORITY dedup
+//   - Stage 2: BUY <= 7d (with TRADE/BUY fallback) & condition-level Quick No-Sell >= 60%
+//   - Stage 3: >= 100 settled markets, Net PnL > 0, Bot 30d cap <= 600 unique markets
+//   - Stage 4: Full pagination + BUY/SELL/SPLIT/MERGE activity join + Hold > 3.0h + Live(<1.5h) <= 20%
+//   - Exact 4 Gates: Zero-Sell > 80% & REDEEM > 80%, ROI >= 5%, Cap-Edge >= +2.5%, Dollar-weighted Event-Z > 2.0
+//     (with exact Weather mutually-exclusive discrete payout variance), Core 20-80c > 80%, >=85c <= 15%,
+//     Hedge ($10 floor + SPLIT/MERGE) < 10%, exTop5 > 0, OPEN loss <= 35%.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <iomanip>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace v932 {
+
+static constexpr double MIN_NET_PNL = 1000.0;
+static constexpr double MIN_PV_PCT = 3.0;
+static constexpr double MAX_INACTIVE_DAYS = 7.0;
+static constexpr double QUICK_NO_SELL_PCT = 60.0;
+static constexpr int    MIN_MARKETS = 100;
+static constexpr int    MAX_MARKETS_30D = 600;
+static constexpr int    MAX_MARKETS_WINDOW = 5000;
+static constexpr int    MAX_ACT_PAGES = 8;
+static constexpr int    MIN_EVENTS = 25;
+static constexpr int    MIN_ACT_MATCHED = 25;
+static constexpr double MIN_HOLD_HOURS = 3.0;
+static constexpr double LIVE_CUTOFF_HOURS = 1.5;
+static constexpr double MAX_LIVE_CAP_PCT = 20.0;
+static constexpr double MIN_ZERO_SELL_PCT = 80.0;
+static constexpr double MIN_HOLD_REDEEM = 80.0;
+static constexpr double MIN_TRUE_ROI = 5.0;
+static constexpr double MIN_CAP_EDGE = 2.5;
+static constexpr double MIN_EVENT_Z = 2.0;
+static constexpr double MIN_CORE_BAND = 80.0;
+static constexpr double MAX_HIGH_FAV = 15.0;
+static constexpr double MAX_HEDGED_PCT = 10.0;
+static constexpr double MAX_OPEN_LOSS_RATIO = 0.35;
+static constexpr double HEDGE_MIN_USDC = 10.0;
+
+static constexpr const char* SETTLED_STATUSES[4] = {
+    "CLOSED", "REDEEMABLE", "REDEEMABLE_LOST", "MERGEABLE"
+};
+
+static inline std::string to_upper_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return out;
+}
+
+static inline std::string to_lower_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+static inline std::string trim_sv(std::string_view s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return std::string(s.substr(a, b - a));
+}
+
+static inline int status_priority(const std::string& st) {
+    if (st == "CLOSED") return 5;
+    if (st == "REDEEMABLE_LOST") return 4;
+    if (st == "REDEEMABLE") return 3;
+    if (st == "MERGEABLE") return 2;
+    if (st == "OPEN") return 1;
+    return 0;
+}
+
+// Portable UTC mktime (matches Python datetime.fromisoformat(..., UTC).timestamp())
+static inline double parse_iso_utc(std::string_view s) {
+    if (s.size() < 10) return -1.0;
+    int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
+    if (std::sscanf(std::string(s).c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &sec) < 3 &&
+        std::sscanf(std::string(s).c_str(), "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &sec) < 3) {
+        return -1.0;
+    }
+    if (Y < 1970 || M < 1 || M > 12 || D < 1 || D > 31) return -1.0;
+    // Howard Hinnant civil-from-days formula (exact, zero TZ dependence on Windows & Linux)
+    int y = Y - (M <= 2 ? 1 : 0);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = static_cast<unsigned>(y - era * 400);
+    unsigned doy = (153u * static_cast<unsigned>(M + (M > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(D) - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    int64_t days = static_cast<int64_t>(era) * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+    return static_cast<double>(days * 86400LL + h * 3600LL + m * 60LL + sec);
+}
+
+static inline double parse_epoch_val(std::string_view body, size_t& p) {
+    jscan::skip_ws(body, p);
+    if (p >= body.size()) return -1.0;
+    if (body[p] == '"') {
+        auto s = jscan::read_str(body, p);
+        if (s.empty()) return -1.0;
+        // Check if numeric string
+        char* endp = nullptr;
+        std::string tmp(s);
+        double v = std::strtod(tmp.c_str(), &endp);
+        if (endp && *endp == '\0' && v > 0.0) return v > 1e11 ? v / 1000.0 : v;
+        return parse_iso_utc(s);
+    }
+    if (body[p] == 'n' || body[p] == 't' || body[p] == 'f') {
+        jscan::skip_val(body, p);
+        return -1.0;
+    }
+    double v = jscan::read_num(body, p, -1.0);
+    if (v <= 0.0) return -1.0;
+    return v > 1e11 ? v / 1000.0 : v;
+}
+
+// Exact port of Python EVENT_SLUG_DATE_RE:
+// ^(.+-on-(?:january|...|december)-\d{1,2}(?:-\d{4})?)(?:-.*)?$
+static inline std::string normalize_event_slug(std::string_view raw) {
+    std::string s = to_lower_ascii(trim_sv(raw));
+    if (s.empty()) return s;
+    static constexpr const char* MONTHS[12] = {
+        "-on-january-", "-on-february-", "-on-march-", "-on-april-",
+        "-on-may-", "-on-june-", "-on-july-", "-on-august-",
+        "-on-september-", "-on-october-", "-on-november-", "-on-december-"
+    };
+    for (const char* mon : MONTHS) {
+        size_t pos = s.find(mon);
+        if (pos != std::string::npos && pos > 0) {
+            size_t d = pos + std::strlen(mon);
+            size_t d0 = d;
+            while (d < s.size() && std::isdigit(static_cast<unsigned char>(s[d])) && (d - d0) < 2) ++d;
+            if (d > d0) {
+                size_t end_pos = d;
+                // Optional -YYYY
+                if (end_pos + 5 <= s.size() && s[end_pos] == '-' &&
+                    std::isdigit(static_cast<unsigned char>(s[end_pos + 1])) &&
+                    std::isdigit(static_cast<unsigned char>(s[end_pos + 2])) &&
+                    std::isdigit(static_cast<unsigned char>(s[end_pos + 3])) &&
+                    std::isdigit(static_cast<unsigned char>(s[end_pos + 4]))) {
+                    end_pos += 5;
+                }
+                if (end_pos == s.size() || s[end_pos] == '-') {
+                    return s.substr(0, end_pos);
+                }
+            }
+        }
+    }
+    return s;
+}
+
+static inline std::string ym_from_epoch(double ts) {
+    std::time_t tt = static_cast<std::time_t>(ts);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &tt);
+#else
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &tt);
+#else
+    gmtime_r(&tt, &tm_utc);
+#endif
+#endif
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d", tm_utc.tm_year + 1900, tm_utc.tm_mon + 1);
+    return std::string(buf);
+}
+
+static inline double calc_median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    size_t n = v.size();
+    if (n % 2 == 1) return v[n / 2];
+    return 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+struct SlimPos {
+    std::string status;
+    std::string condition_id;
+    std::string token_id;
+    std::string event_id;
+    std::string event_slug;
+    std::string outcome_norm;
+    double avg_price = 0.0;
+    double total_size = 0.0;
+    double entry_cost = 0.0;
+    double total_cost = 0.0;
+    double realized_pnl = 0.0;
+    double unrealized_pnl = 0.0;
+    bool has_unrealized = false;
+    double current_value = 0.0;
+    double first_entry_at = -1.0;
+    double last_event_at = -1.0;
+};
+
+struct SlimAct {
+    std::string type;
+    std::string side;
+    std::string token_id;
+    std::string condition_id;
+    double usdc_size = 0.0;
+    double price = 0.0;
+    double size = 0.0;
+    double timestamp = -1.0;
+};
+
+struct PageMeta {
+    std::string next_cursor;
+    bool has_more = false;
+    bool stopped = false;
+    int raw_count = 0;
+};
+
+static inline PageMeta parse_positions_page(
+    const std::string& json_body,
+    const char* status_hint,
+    double stop_ts, // < 0 means no stop
+    std::vector<SlimPos>& out
+) {
+    PageMeta meta;
+    if (json_body.empty()) return meta;
+    std::string_view sv(json_body);
+    // Parse pagination.has_more if present
+    size_t hm = sv.find("\"has_more\"");
+    if (hm != std::string_view::npos) {
+        size_t c = sv.find(':', hm + 10);
+        if (c != std::string_view::npos) {
+            ++c; jscan::skip_ws(sv, c);
+            meta.has_more = (c < sv.size() && sv[c] == 't');
+        }
+    }
+    meta.next_cursor = jscan::parse_data_array(sv, [&](std::string_view b, size_t& p) {
+        SlimPos sp;
+        sp.status = status_hint;
+        int ap_prio = 0, ts_prio = 0, ec_prio = 0, slug_prio = 0, tok_prio = 0;
+        double ts_upd = -1.0, ts_ts = -1.0, ts_cr = -1.0;
+        while (p < b.size()) {
+            jscan::skip_ws(b, p);
+            if (p >= b.size() || b[p] == '}') { ++p; break; }
+            if (b[p] == ',') { ++p; continue; }
+            auto k = jscan::read_str(b, p);
+            jscan::skip_ws(b, p);
+            if (p < b.size() && b[p] == ':') ++p;
+            jscan::skip_ws(b, p);
+            if (k == "status") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty()) sp.status = to_upper_ascii(v); }
+            else if (k == "condition_id" || k == "conditionId") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty() && (k == "condition_id" || sp.condition_id.empty())) sp.condition_id = v; }
+            else if (k == "token_id" || k == "asset" || k == "asset_id") {
+                int pr = (k == "token_id") ? 3 : (k == "asset" ? 2 : 1);
+                auto v = trim_sv(jscan::read_str(b, p));
+                if (!v.empty() && pr >= tok_prio) { sp.token_id = v; tok_prio = pr; }
+            }
+            else if (k == "event_id" || k == "eventId") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty() && (k == "event_id" || sp.event_id.empty())) sp.event_id = v; }
+            else if (k == "event_slug" || k == "eventSlug" || k == "slug") {
+                int pr = (k == "event_slug") ? 3 : (k == "eventSlug" ? 2 : 1);
+                auto v = trim_sv(jscan::read_str(b, p));
+                if (!v.empty() && pr >= slug_prio) { sp.event_slug = v; slug_prio = pr; }
+            }
+            else if (k == "outcome" || k == "side") { auto v = to_lower_ascii(trim_sv(jscan::read_str(b, p))); if (!v.empty() && (k == "outcome" || sp.outcome_norm.empty())) sp.outcome_norm = v; }
+            else if (k == "avg_price" || k == "avgPrice") {
+                int pr = (k == "avg_price") ? 2 : 1;
+                if (p < b.size() && b[p] != 'n' && pr >= ap_prio) { sp.avg_price = jscan::read_num(b, p, 0.0); ap_prio = pr; }
+                else jscan::skip_val(b, p);
+            }
+            else if (k == "total_size" || k == "size" || k == "current_size") {
+                int pr = (k == "total_size") ? 3 : (k == "size" ? 2 : 1);
+                if (p < b.size() && b[p] != 'n' && pr >= ts_prio) { sp.total_size = jscan::read_num(b, p, 0.0); ts_prio = pr; }
+                else jscan::skip_val(b, p);
+            }
+            else if (k == "entry_cost_usdc" || k == "initial_value") {
+                int pr = (k == "entry_cost_usdc") ? 2 : 1;
+                if (p < b.size() && b[p] != 'n' && pr >= ec_prio) { sp.entry_cost = jscan::read_num(b, p, 0.0); ec_prio = pr; }
+                else jscan::skip_val(b, p);
+            }
+            else if (k == "total_cost_usdc") sp.total_cost = jscan::read_num(b, p, 0.0);
+            else if (k == "realized_pnl") sp.realized_pnl = jscan::read_num(b, p, 0.0);
+            else if (k == "unrealized_pnl") {
+                if (p < b.size() && b[p] != 'n') { sp.unrealized_pnl = jscan::read_num(b, p, 0.0); sp.has_unrealized = true; }
+                else jscan::skip_val(b, p);
+            }
+            else if (k == "current_value") sp.current_value = jscan::read_num(b, p, 0.0);
+            else if (k == "first_entry_at") sp.first_entry_at = parse_epoch_val(b, p);
+            else if (k == "created_at") ts_cr = parse_epoch_val(b, p);
+            else if (k == "last_event_at") sp.last_event_at = parse_epoch_val(b, p);
+            else if (k == "updated_at") ts_upd = parse_epoch_val(b, p);
+            else if (k == "timestamp") ts_ts = parse_epoch_val(b, p);
+            else jscan::skip_val(b, p);
+        }
+        if (sp.first_entry_at < 0.0 && ts_cr > 0.0) sp.first_entry_at = ts_cr;
+        if (sp.last_event_at < 0.0) sp.last_event_at = (ts_upd > 0.0 ? ts_upd : ts_ts);
+        ++meta.raw_count;
+        if (stop_ts > 0.0 && sp.last_event_at > 0.0 && sp.last_event_at < stop_ts) {
+            meta.stopped = true;
+            return;
+        }
+        out.push_back(std::move(sp));
+    });
+    if (!meta.has_more && !meta.next_cursor.empty()) meta.has_more = true;
+    if (meta.raw_count == 0) meta.has_more = false;
+    return meta;
+}
+
+static inline PageMeta parse_activity_page(
+    const std::string& json_body,
+    double stop_ts,
+    std::vector<SlimAct>& out
+) {
+    PageMeta meta;
+    if (json_body.empty()) return meta;
+    std::string_view sv(json_body);
+    size_t hm = sv.find("\"has_more\"");
+    if (hm != std::string_view::npos) {
+        size_t c = sv.find(':', hm + 10);
+        if (c != std::string_view::npos) {
+            ++c; jscan::skip_ws(sv, c);
+            meta.has_more = (c < sv.size() && sv[c] == 't');
+        }
+    }
+    meta.next_cursor = jscan::parse_data_array(sv, [&](std::string_view b, size_t& p) {
+        SlimAct sa;
+        sa.type = "TRADE";
+        bool has_u = false;
+        double ts_cr = -1.0;
+        while (p < b.size()) {
+            jscan::skip_ws(b, p);
+            if (p >= b.size() || b[p] == '}') { ++p; break; }
+            if (b[p] == ',') { ++p; continue; }
+            auto k = jscan::read_str(b, p);
+            jscan::skip_ws(b, p);
+            if (p < b.size() && b[p] == ':') ++p;
+            jscan::skip_ws(b, p);
+            if (k == "type" || k == "activity_type") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty()) sa.type = to_upper_ascii(v); }
+            else if (k == "side") sa.side = to_upper_ascii(trim_sv(jscan::read_str(b, p)));
+            else if (k == "token_id" || k == "asset" || k == "asset_id") { if (sa.token_id.empty()) sa.token_id = trim_sv(jscan::read_str(b, p)); else jscan::skip_val(b, p); }
+            else if (k == "condition_id" || k == "conditionId") { if (sa.condition_id.empty()) sa.condition_id = trim_sv(jscan::read_str(b, p)); else jscan::skip_val(b, p); }
+            else if ((k == "usdc_size" || k == "amount_usdc" || k == "amount") && !has_u) { sa.usdc_size = jscan::read_num(b, p, 0.0); has_u = true; }
+            else if (k == "price") sa.price = jscan::read_num(b, p, 0.0);
+            else if (k == "size") sa.size = jscan::read_num(b, p, 0.0);
+            else if (k == "timestamp") sa.timestamp = parse_epoch_val(b, p);
+            else if (k == "created_at") ts_cr = parse_epoch_val(b, p);
+            else jscan::skip_val(b, p);
+        }
+        if (sa.timestamp < 0.0 && ts_cr > 0.0) sa.timestamp = ts_cr;
+        ++meta.raw_count;
+        if (stop_ts > 0.0 && sa.timestamp > 0.0 && sa.timestamp < stop_ts) {
+            meta.stopped = true;
+            return;
+        }
+        out.push_back(std::move(sa));
+    });
+    if (!meta.has_more && !meta.next_cursor.empty()) meta.has_more = true;
+    if (meta.raw_count == 0) meta.has_more = false;
+    return meta;
+}
+
+static inline int count_unique_markets_30d(const std::vector<SlimPos>& rows, double now_ts) {
+    const double cut_30d = now_ts - 30.0 * 86400.0;
+    std::unordered_set<std::string> seen;
+    seen.reserve(rows.size());
+    for (const auto& p : rows) {
+        if (p.status == "OPEN") continue;
+        if (p.last_event_at > 0.0 && p.last_event_at >= cut_30d) {
+            if (!p.condition_id.empty()) seen.insert("cid:" + p.condition_id);
+            else if (!p.token_id.empty()) seen.insert("tk:" + p.token_id);
+        }
+    }
+    return static_cast<int>(seen.size());
+}
+
+struct LedgerRow {
+    std::string status;
+    std::string condition_id;
+    std::string token_id;
+    std::string outcome_norm;
+    std::string event_cluster_id;
+    double avg_price = 0.0;
+    double total_pnl = 0.0;
+    double true_cost = 0.0;
+    double first_ts = -1.0;
+    double last_ts = -1.0;
+    double hold_hours = -1.0; // <0 means NaN
+    int buy_cnt = 0;
+    int sell_cnt = 0;
+    int split_merge_cnt = 0;
+    bool has_act_match = false;
+    bool is_hold_expiry = false;
+    bool is_hedged = false;
+};
+
+static inline std::vector<LedgerRow> build_ledger(
+    const std::vector<SlimPos>& raw_pos,
+    const std::vector<SlimAct>& raw_act,
+    bool sells_complete,
+    int window_days,
+    double now_ts
+) {
+    if (raw_pos.empty()) return {};
+
+    // 1. Dedup by STATUS_PRIORITY on tk:<token_id> else co:<cid>|<outcome>
+    struct DedupEntry { int prio; size_t idx; };
+    std::unordered_map<std::string, DedupEntry> dmap;
+    dmap.reserve(raw_pos.size() * 2);
+    for (size_t i = 0; i < raw_pos.size(); ++i) {
+        const auto& p = raw_pos[i];
+        std::string dk = !p.token_id.empty() ? ("tk:" + p.token_id) : ("co:" + p.condition_id + "|" + p.outcome_norm);
+        int pr = status_priority(p.status);
+        auto it = dmap.find(dk);
+        if (it == dmap.end() || pr > it->second.prio) {
+            dmap[dk] = {pr, i};
+        }
+    }
+
+    // 2. Aggregate Activity (BUY by token_id, SELL by token_id, SPLIT/MERGE by condition_id)
+    struct BuyAgg { double usdc = 0.0; int cnt = 0; double min_ts = -1.0; };
+    struct SellAgg { int cnt = 0; double max_ts = -1.0; };
+    std::unordered_map<std::string, BuyAgg> buy_map;
+    std::unordered_map<std::string, SellAgg> sell_map;
+    std::unordered_map<std::string, int> sm_map;
+    for (const auto& a : raw_act) {
+        double u = (a.usdc_size > 0.0) ? a.usdc_size : (a.price * a.size);
+        if (a.type == "TRADE" && a.side == "BUY" && !a.token_id.empty()) {
+            auto& b = buy_map[a.token_id];
+            b.usdc += u;
+            b.cnt += 1;
+            if (a.timestamp > 0.0 && (b.min_ts < 0.0 || a.timestamp < b.min_ts)) b.min_ts = a.timestamp;
+        } else if (a.type == "TRADE" && a.side == "SELL" && !a.token_id.empty()) {
+            auto& s = sell_map[a.token_id];
+            s.cnt += 1;
+            if (a.timestamp > 0.0 && (s.max_ts < 0.0 || a.timestamp > s.max_ts)) s.max_ts = a.timestamp;
+        } else if ((a.type == "SPLIT" || a.type == "MERGE") && !a.condition_id.empty()) {
+            sm_map[a.condition_id] += 1;
+        }
+    }
+
+    const double cut_win = (window_days > 0) ? (now_ts - static_cast<double>(window_days) * 86400.0) : -1.0;
+    std::vector<LedgerRow> rows;
+    rows.reserve(dmap.size());
+
+    for (const auto& [dk, de] : dmap) {
+        const auto& p = raw_pos[de.idx];
+        LedgerRow r;
+        r.status = p.status;
+        r.condition_id = p.condition_id;
+        r.token_id = p.token_id;
+        r.outcome_norm = p.outcome_norm;
+        r.avg_price = p.avg_price;
+
+        double upnl = p.has_unrealized ? p.unrealized_pnl : ((p.status == "OPEN") ? (p.current_value - p.entry_cost) : 0.0);
+        r.total_pnl = p.realized_pnl + upnl;
+
+        double act_buy = 0.0;
+        double first_buy_ts = -1.0, last_exit_ts = -1.0;
+        if (!p.token_id.empty()) {
+            auto bi = buy_map.find(p.token_id);
+            if (bi != buy_map.end()) { act_buy = bi->second.usdc; r.buy_cnt = bi->second.cnt; first_buy_ts = bi->second.min_ts; }
+            auto si = sell_map.find(p.token_id);
+            if (si != sell_map.end()) { r.sell_cnt = si->second.cnt; last_exit_ts = si->second.max_ts; }
+        }
+        if (!p.condition_id.empty()) {
+            auto smi = sm_map.find(p.condition_id);
+            if (smi != sm_map.end()) r.split_merge_cnt = smi->second;
+        }
+
+        double pos_c = std::max(p.entry_cost, p.total_cost);
+        double ts_c = (act_buy <= 0.05 && pos_c <= 0.05 && p.total_size > 0.0 && p.avg_price > 0.001 && p.avg_price <= 1.0)
+            ? (p.total_size * p.avg_price) : 0.0;
+        double imp_c = (p.avg_price > 0.001 && p.avg_price < 0.999 && p.realized_pnl > 0.0)
+            ? (p.realized_pnl * p.avg_price / (1.0 - p.avg_price))
+            : (p.realized_pnl < 0.0 ? std::fabs(p.realized_pnl) : 0.0);
+        double max_ab = std::max(act_buy, pos_c);
+        r.true_cost = (max_ab > 0.05) ? max_ab : ((ts_c > 0.05) ? ts_c : imp_c);
+
+        if (!(r.status == "OPEN" || std::fabs(r.total_pnl) > 1e-6 || r.true_cost > 0.01)) continue;
+
+        r.first_ts = (first_buy_ts > 0.0) ? first_buy_ts : ((p.first_entry_at > 0.0) ? p.first_entry_at : p.last_event_at);
+        r.last_ts = (p.last_event_at > 0.0) ? p.last_event_at : ((last_exit_ts > 0.0) ? last_exit_ts : r.first_ts);
+        double exit_t = (last_exit_ts > 0.0) ? last_exit_ts : p.last_event_at;
+        if (r.first_ts > 0.0 && exit_t > 0.0 && exit_t >= r.first_ts) {
+            r.hold_hours = (exit_t - r.first_ts) / 3600.0;
+        }
+
+        if (cut_win > 0.0) {
+            bool keep = (r.status == "OPEN") || (r.last_ts > 0.0 && r.last_ts >= cut_win) || (r.first_ts > 0.0 && r.first_ts >= cut_win);
+            if (!keep) continue;
+        }
+
+        r.has_act_match = (r.buy_cnt + r.sell_cnt) > 0;
+        r.is_hold_expiry = (r.status != "OPEN") && (r.sell_cnt == 0) && (sells_complete || r.has_act_match);
+
+        std::string nslug = normalize_event_slug(p.event_slug);
+        if (!p.event_id.empty()) r.event_cluster_id = "ev:" + p.event_id;
+        else if (!nslug.empty()) r.event_cluster_id = "slug:" + nslug;
+        else r.event_cluster_id = "cid:" + p.condition_id;
+
+        rows.push_back(std::move(r));
+    }
+
+    // 3. Hedged condition_id detection (true_cost >= HEDGE_MIN_USDC with >= 2 distinct outcomes)
+    std::unordered_map<std::string, std::unordered_set<std::string>> cid_outcomes;
+    for (const auto& r : rows) {
+        if (!r.condition_id.empty() && r.true_cost >= HEDGE_MIN_USDC) {
+            cid_outcomes[r.condition_id].insert(r.outcome_norm);
+        }
+    }
+    for (auto& r : rows) {
+        bool two_sided = false;
+        if (!r.condition_id.empty()) {
+            auto it = cid_outcomes.find(r.condition_id);
+            if (it != cid_outcomes.end() && it->second.size() >= 2) two_sided = true;
+        }
+        r.is_hedged = two_sided || (r.split_merge_cnt > 0);
+    }
+    return rows;
+}
+
+struct EvalResult {
+    int gates = 0;
+    int n_events = 0;
+    int n_matched = 0;
+    int markets_30d = 0;
+    double med_hold = -1.0;
+    double live_cap_pct = 100.0;
+    double zero_sell_pct = 0.0;
+    double redeem_pnl_pct = 0.0;
+    double tot_pnl = 0.0;
+    double tot_cost = 0.0;
+    double roi_pct = 0.0;
+    double cap_edge_pct = 0.0;
+    double z_score = 0.0;
+    double deflated_z = 0.0;
+    double core_pct = 0.0;
+    double high_fav_pct = 0.0;
+    double hedged_pct = 0.0;
+    double ex_top5 = 0.0;
+    double ex_top5_pct = 0.0;
+    double open_pnl = 0.0;
+    double med_pos = 0.0;
+    double pnl_30d = 0.0;
+    double roi_30d = 0.0;
+    int n_30d = 0;
+    int streak_pos = 0;
+    int streak_tot = 0;
+    int wf_pos = 0;
+    int wf_tot = 0;
+    std::string flags;
+};
+
+static inline std::pair<double, int> calc_event_z_v932(const std::vector<const LedgerRow*>& settled, bool is_weather) {
+    if (settled.empty()) return {0.0, 0};
+    double cost_sum = 0.0, tot_pnl = 0.0;
+    std::vector<double> cost_safe(settled.size()), p_clip(settled.size()), std_rows(settled.size());
+    std::unordered_map<std::string, std::vector<size_t>> idx_by_ev;
+    idx_by_ev.reserve(settled.size());
+
+    for (size_t i = 0; i < settled.size(); ++i) {
+        double c = std::max(0.0, settled[i]->true_cost);
+        double p = std::min(0.98, std::max(0.02, settled[i]->avg_price));
+        cost_safe[i] = c;
+        p_clip[i] = p;
+        std_rows[i] = c * std::sqrt((1.0 - p) / p);
+        cost_sum += c;
+        tot_pnl += settled[i]->total_pnl;
+        if (c > 0.0) idx_by_ev[settled[i]->event_cluster_id].push_back(i);
+    }
+    if (cost_sum <= 0.0) return {0.0, 0};
+
+    double var_sum = 0.0;
+    for (const auto& [ev_id, idxs] : idx_by_ev) {
+        if (idxs.size() == 1) {
+            double s = std_rows[idxs[0]];
+            var_sum += s * s;
+            continue;
+        }
+        bool all_yn = true;
+        if (is_weather) {
+            for (size_t i : idxs) {
+                if (settled[i]->outcome_norm != "yes" && settled[i]->outcome_norm != "no") { all_yn = false; break; }
+            }
+        }
+        if (is_weather && all_yn) {
+            struct CidD { double s_yes = 0.0, s_no = 0.0, q_num = 0.0, q_den = 0.0; };
+            std::unordered_map<std::string, CidD> cid_data;
+            bool valid_cids = true;
+            for (size_t i : idxs) {
+                if (settled[i]->condition_id.empty()) { valid_cids = false; break; }
+                double c = cost_safe[i], p = p_clip[i], sh = c / p;
+                auto& d = cid_data[settled[i]->condition_id];
+                if (settled[i]->outcome_norm == "yes") { d.s_yes += sh; d.q_num += c * p; }
+                else { d.s_no += sh; d.q_num += c * (1.0 - p); }
+                d.q_den += c;
+            }
+            if (valid_cids && cid_data.size() >= 2) {
+                std::vector<double> qs;
+                qs.reserve(cid_data.size());
+                double sum_q = 0.0, b0 = 0.0;
+                for (const auto& [cid, d] : cid_data) {
+                    double q = d.q_num / d.q_den;
+                    qs.push_back(q);
+                    sum_q += q;
+                    b0 += d.s_no;
+                }
+                if (sum_q > 0.0 && sum_q <= 1.20) {
+                    double scale = (sum_q > 1.0) ? (1.0 / sum_q) : 1.0;
+                    double sum_qn = 0.0;
+                    std::vector<double> q_norm; q_norm.reserve(qs.size());
+                    for (double q : qs) { double qn = q * scale; q_norm.push_back(qn); sum_qn += qn; }
+                    double q0 = std::max(0.0, 1.0 - sum_qn);
+                    std::vector<double> payouts; payouts.reserve(cid_data.size());
+                    for (const auto& [cid, d] : cid_data) payouts.push_back(b0 + d.s_yes - d.s_no);
+                    double mu = q0 * b0;
+                    for (size_t k = 0; k < q_norm.size(); ++k) mu += q_norm[k] * payouts[k];
+                    double var_ev = q0 * (b0 - mu) * (b0 - mu);
+                    for (size_t k = 0; k < q_norm.size(); ++k) var_ev += q_norm[k] * (payouts[k] - mu) * (payouts[k] - mu);
+                    var_sum += std::max(0.0, var_ev);
+                    continue;
+                }
+            }
+        }
+        double s_ev = 0.0;
+        for (size_t i : idxs) s_ev += std_rows[i];
+        var_sum += s_ev * s_ev;
+    }
+    double denom = std::sqrt(var_sum);
+    return {denom > 0.0 ? (tot_pnl / denom) : 0.0, static_cast<int>(idx_by_ev.size())};
+}
+
+static inline EvalResult evaluate_v932(
+    const std::vector<LedgerRow>& ledger,
+    bool is_weather,
+    double evt_max_z,
+    bool sells_complete,
+    double now_ts
+) {
+    EvalResult er;
+    std::vector<const LedgerRow*> settled, open_rows;
+    settled.reserve(ledger.size());
+    for (const auto& r : ledger) {
+        if (r.status == "OPEN") open_rows.push_back(&r);
+        else settled.push_back(&r);
+    }
+    if (settled.empty()) { er.flags = "Chưa có vị thế đã đóng"; return er; }
+
+    // 30d recent stats & median size
+    const double cut_30d = now_ts - 30.0 * 86400.0;
+    std::vector<double> costs_30d, costs_all;
+    std::unordered_set<std::string> m30_keys;
+    double pnl_30d = 0.0, cost_30d = 0.0;
+    int n_30d = 0;
+    for (const auto* r : settled) {
+        costs_all.push_back(r->true_cost);
+        if (r->last_ts > 0.0 && r->last_ts >= cut_30d) {
+            costs_30d.push_back(r->true_cost);
+            pnl_30d += r->total_pnl;
+            cost_30d += r->true_cost;
+            ++n_30d;
+            if (!r->condition_id.empty()) m30_keys.insert("cid:" + r->condition_id);
+            else if (!r->token_id.empty()) m30_keys.insert("tk:" + r->token_id);
+        }
+    }
+    er.med_pos = (costs_30d.size() >= 10) ? calc_median(costs_30d) : calc_median(costs_all);
+    er.markets_30d = static_cast<int>(m30_keys.size());
+    er.pnl_30d = pnl_30d;
+    er.roi_30d = (cost_30d > 0.0) ? (pnl_30d / cost_30d * 100.0) : 0.0;
+    er.n_30d = n_30d;
+
+    auto [z_score, n_events] = calc_event_z_v932(settled, is_weather);
+    er.z_score = z_score;
+    er.n_events = n_events;
+    er.deflated_z = z_score - evt_max_z;
+
+    // Gate 1: Sample size & hold hours
+    std::vector<const LedgerRow*> matched;
+    std::vector<double> hold_m, hold_all;
+    double live_cost = 0.0, hp_cost = 0.0;
+    for (const auto* r : settled) {
+        if (r->has_act_match) {
+            matched.push_back(r);
+            if (r->hold_hours >= 0.0) hold_m.push_back(r->hold_hours);
+        }
+        if (r->hold_hours >= 0.0) {
+            hold_all.push_back(r->hold_hours);
+            hp_cost += r->true_cost;
+            if (r->hold_hours < LIVE_CUTOFF_HOURS) live_cost += r->true_cost;
+        }
+    }
+    er.n_matched = static_cast<int>(matched.size());
+    const auto& vh = (hold_m.size() >= 5) ? hold_m : hold_all;
+    bool has_hold = (vh.size() >= 5);
+    er.med_hold = has_hold ? calc_median(vh) : -1.0;
+    er.live_cap_pct = has_hold ? (live_cost / std::max(hp_cost, 1.0) * 100.0) : 100.0;
+
+    std::vector<std::string> f1, f2, f3, f4, notes;
+    if (n_events < MIN_EVENTS) f1.push_back("Events " + std::to_string(n_events) + "<25");
+    if (er.n_matched < MIN_ACT_MATCHED) f1.push_back("ActMatch " + std::to_string(er.n_matched) + "<25");
+    if (!has_hold) f1.push_back("Hold N/A (<5 mẫu)");
+    else if (er.med_hold <= MIN_HOLD_HOURS) {
+        char b[48]; std::snprintf(b, sizeof(b), "Hold %.1fh<=3.0h", er.med_hold); f1.push_back(b);
+    }
+    if (has_hold && er.live_cap_pct > MAX_LIVE_CAP_PCT) {
+        char b[48]; std::snprintf(b, sizeof(b), "Live %.0f%%>20%%", er.live_cap_pct); f1.push_back(b);
+    }
+
+    // Gate 2: Zero-Sell > 80% AND REDEEM PnL > 80%
+    int zs_cnt = 0;
+    double matched_pos_pnl = 0.0, hold_pos_pnl = 0.0;
+    for (const auto* r : matched) {
+        if (r->sell_cnt == 0) ++zs_cnt;
+        if (r->total_pnl > 0.0) {
+            matched_pos_pnl += r->total_pnl;
+            if (r->is_hold_expiry) hold_pos_pnl += r->total_pnl;
+        }
+    }
+    er.zero_sell_pct = matched.empty() ? 0.0 : (100.0 * static_cast<double>(zs_cnt) / static_cast<double>(matched.size()));
+    er.redeem_pnl_pct = (matched_pos_pnl > 0.0) ? (100.0 * hold_pos_pnl / matched_pos_pnl) : 0.0;
+    if (er.zero_sell_pct <= MIN_ZERO_SELL_PCT) { char b[48]; std::snprintf(b, sizeof(b), "ZeroSell %.0f%%<=80%%", er.zero_sell_pct); f2.push_back(b); }
+    if (er.redeem_pnl_pct <= MIN_HOLD_REDEEM) { char b[48]; std::snprintf(b, sizeof(b), "REDEEM %.0f%%<=80%%", er.redeem_pnl_pct); f2.push_back(b); }
+
+    // Gate 3: ROI >= 5%, Cap-Weighted Realized Edge >= +2.5%, Event-Z > 2.0
+    double tot_cost = 0.0, tot_pnl = 0.0, edge_num = 0.0;
+    double core_cost = 0.0, hf_cost = 0.0, hdg_cost = 0.0;
+    std::vector<double> pnls; pnls.reserve(settled.size());
+    for (const auto* r : settled) {
+        tot_cost += r->true_cost;
+        tot_pnl += r->total_pnl;
+        pnls.push_back(r->total_pnl);
+        double cs = std::max(0.0, r->true_cost);
+        double pc = std::min(0.98, std::max(0.02, r->avg_price));
+        double rr = (cs > 0.05) ? (r->total_pnl / cs) : 0.0;
+        double rp = std::min(1.0, std::max(0.0, pc * (1.0 + rr)));
+        edge_num += (rp - pc) * cs;
+        if (r->avg_price >= 0.20 && r->avg_price <= 0.80) core_cost += r->true_cost;
+        if (r->avg_price >= 0.85) hf_cost += r->true_cost;
+        if (r->is_hedged) hdg_cost += r->true_cost;
+    }
+    er.tot_cost = tot_cost;
+    er.tot_pnl = tot_pnl;
+    er.roi_pct = (tot_cost > 0.0) ? (tot_pnl / tot_cost * 100.0) : 0.0;
+    er.cap_edge_pct = edge_num / std::max(tot_cost, 1.0) * 100.0;
+    if (er.roi_pct < MIN_TRUE_ROI) { char b[48]; std::snprintf(b, sizeof(b), "ROI %+.1f%%<5.0%%", er.roi_pct); f3.push_back(b); }
+    if (er.cap_edge_pct < MIN_CAP_EDGE) { char b[48]; std::snprintf(b, sizeof(b), "Edge %+.1f%%<+2.5%%", er.cap_edge_pct); f3.push_back(b); }
+    if (er.z_score <= MIN_EVENT_Z) { char b[48]; std::snprintf(b, sizeof(b), "EvZ %.2f<=2.0", er.z_score); f3.push_back(b); }
+
+    // Gate 4: Core 20-80c > 80%, >=85c <= 15%, Hedge < 10%, exTop5 > 0, OPEN loss <= 35%
+    er.core_pct = core_cost / std::max(tot_cost, 1.0) * 100.0;
+    er.high_fav_pct = hf_cost / std::max(tot_cost, 1.0) * 100.0;
+    er.hedged_pct = hdg_cost / std::max(tot_cost, 1.0) * 100.0;
+    std::sort(pnls.begin(), pnls.end(), std::greater<double>());
+    double top5 = 0.0;
+    for (size_t k = 0; k < std::min<size_t>(5, pnls.size()); ++k) top5 += pnls[k];
+    er.ex_top5 = tot_pnl - top5;
+    er.ex_top5_pct = (tot_pnl > 0.0) ? (er.ex_top5 / tot_pnl * 100.0) : 0.0;
+
+    double open_pnl = 0.0;
+    for (const auto* r : open_rows) open_pnl += r->total_pnl;
+    er.open_pnl = open_pnl;
+    bool open_baghold = (open_pnl < -MAX_OPEN_LOSS_RATIO * std::max(tot_pnl, 1.0));
+
+    if (er.core_pct <= MIN_CORE_BAND) { char b[48]; std::snprintf(b, sizeof(b), "Core20-80 %.0f%%<=80%%", er.core_pct); f4.push_back(b); }
+    if (er.high_fav_pct > MAX_HIGH_FAV) { char b[48]; std::snprintf(b, sizeof(b), ">=85c %.0f%%>15%%", er.high_fav_pct); f4.push_back(b); }
+    if (er.hedged_pct >= MAX_HEDGED_PCT) { char b[48]; std::snprintf(b, sizeof(b), "Hedge %.0f%%>=10%%", er.hedged_pct); f4.push_back(b); }
+    if (er.ex_top5 <= 0.0) f4.push_back("exTop5<=0");
+    if (open_baghold) f4.push_back("Gồng lỗ OPEN");
+
+    // Monthly consistency + Walk-Forward 30d (3 buckets: 90-60, 60-30, 30-0)
+    std::map<std::string, double> m_pnl;
+    int ts_valid_cnt = 0;
+    int wf_cnt[3] = {0, 0, 0};
+    double wf_sum[3] = {0.0, 0.0, 0.0};
+    for (const auto* r : settled) {
+        if (r->last_ts > 0.0) {
+            ++ts_valid_cnt;
+            m_pnl[ym_from_epoch(r->last_ts)] += r->total_pnl;
+            double age_d = (now_ts - r->last_ts) / 86400.0;
+            if (age_d <= 90.0 && age_d > 60.0) { wf_cnt[0]++; wf_sum[0] += r->total_pnl; }
+            else if (age_d <= 60.0 && age_d > 30.0) { wf_cnt[1]++; wf_sum[1] += r->total_pnl; }
+            else if (age_d <= 30.0 && age_d >= -1.0) { wf_cnt[2]++; wf_sum[2] += r->total_pnl; }
+        }
+    }
+    if (ts_valid_cnt >= 10) {
+        er.streak_tot = static_cast<int>(m_pnl.size());
+        for (const auto& [ym, pv] : m_pnl) if (pv > 0.0) ++er.streak_pos;
+        for (int k = 0; k < 3; ++k) if (wf_cnt[k] >= 5) { ++er.wf_tot; if (wf_sum[k] > 0.0) ++er.wf_pos; }
+    }
+
+    er.gates = (f1.empty() ? 1 : 0) + (f2.empty() ? 1 : 0) + (f3.empty() ? 1 : 0) + (f4.empty() ? 1 : 0);
+
+    // Display-only warning notes (exact match to v9.3.2)
+    if (!sells_complete) notes.push_back("⚠️ Thiếu SELL cũ (>4.000)");
+    if (er.deflated_z < 0.0) notes.push_back("⚠️ Z dưới E[max Z]");
+    if (n_30d >= 5 && pnl_30d < -0.5) notes.push_back("⚠️ Âm 30d");
+    if (tot_pnl > 0.0 && er.ex_top5 > 0.0 && er.ex_top5_pct < 10.0) notes.push_back("⚠️ exTop5 <10%");
+    if (er.hedged_pct >= 7.0 && er.hedged_pct < MAX_HEDGED_PCT) notes.push_back("⚠️ Hedge sát trần (7-10%)");
+    if (!open_baghold && tot_pnl > 0.0 && open_pnl < -0.20 * tot_pnl) notes.push_back("⚠️ Lỗ OPEN sát trần (20-35%)");
+
+    std::string fl;
+    auto app = [&](const std::vector<std::string>& v) {
+        for (const auto& s : v) { if (!fl.empty()) fl += " • "; fl += s; }
+    };
+    app(f1); app(f2); app(f3); app(f4); app(notes);
+    er.flags = fl.empty() ? "Pass 4/4 sạch" : fl;
+    return er;
+}
+
+// ==================== FULL 4-STAGE HTTP/2 MULTIPLEXED v9.3.2 SCANNER ====================
+static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& cache, bool dump_all_t3 = false) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const double now_ts = static_cast<double>(std::time(nullptr));
+    const double stop_ts = (sp.window_days > 0) ? (now_ts - static_cast<double>(sp.window_days) * 86400.0) : -1.0;
+
+    std::vector<std::string> cats = sp.markets.empty() ? std::vector<std::string>{"WEATHER"} : sp.markets;
+    const bool is_weather = (cats.size() == 1 && to_upper_ascii(cats[0]) == "WEATHER");
+
+    // -------- STAGE 1: LEADERBOARD --------
+    emit_progress(0.05, "⏳ Chặng 1: Kéo Leaderboard chuẩn v9.3.2 (HTTP/2 Multiplex)...");
+    std::vector<std::string> periods = (sp.range == "CROSS_MA") ? std::vector<std::string>{"MONTH", "ALL"} : std::vector<std::string>{to_upper_ascii(sp.range)};
+    std::vector<std::string> orders = sp.merge_vol ? std::vector<std::string>{"PNL", "VOL"} : std::vector<std::string>{to_upper_ascii(sp.order)};
+    const int n_slices = static_cast<int>(periods.size() * orders.size());
+    const int per_n = std::min(1000, static_cast<int>(std::ceil(static_cast<double>(sp.top_n) * (n_slices == 1 ? 1.5 : 0.85))));
+    const int lim_req = std::min(500, std::max(50, per_n));
+    const int max_lb_pages = (per_n + 499) / 500;
+
+    struct LbSlice { std::string cat, per, ord, cursor; int collected = 0; bool done = false; };
+    std::vector<LbSlice> slices;
+    for (const auto& c : cats) {
+        std::string cu = to_upper_ascii(c);
+        if (cu == "ALL") cu = "OVERALL";
+        for (const auto& p : periods)
+            for (const auto& o : orders)
+                slices.push_back({cu, p, o, "", 0, false});
+    }
+
+    struct LbRec {
+        int rank = 999999;
+        std::string name;
+        std::string addr;
+        std::string primary_market;
+        double pnl = 0.0;
+        double vol = 0.0;
+        double pv = 0.0;
+    };
+    std::unordered_map<std::string, LbRec> wmap;
+
+    for (int pg = 0; pg < max_lb_pages; ++pg) {
+        std::vector<size_t> active;
+        std::vector<std::string> urls, keys;
+        for (size_t i = 0; i < slices.size(); ++i) {
+            if (slices[i].done) continue;
+            active.push_back(i);
+            std::string u = "https://data-api.polymarket.com/v2/leaderboard?category=" + slices[i].cat +
+                            "&time_period=" + slices[i].per + "&order_by=" + slices[i].ord;
+            if (pg == 0) u += "&limit=" + std::to_string(lim_req);
+            else u += "&cursor=" + http.url_encode(slices[i].cursor);
+            urls.push_back(u);
+            keys.push_back(""); // always fresh leaderboard
+        }
+        if (active.empty()) break;
+        std::vector<std::string> bodies;
+        http.batch_get(urls, keys, nullptr, static_cast<int64_t>(now_ts), sp.streams, bodies);
+
+        for (size_t k = 0; k < active.size(); ++k) {
+            auto& sl = slices[active[k]];
+            if (bodies[k].empty()) { sl.done = true; continue; }
+            int idx_in_pg = 0;
+            double last_pnl = 1e9;
+            std::string nc = jscan::parse_data_array(bodies[k], [&](std::string_view b, size_t& p) {
+                std::string addr, name;
+                double pnl = 0.0, vol = 0.0;
+                int rank = sl.collected + 1;
+                while (p < b.size()) {
+                    jscan::skip_ws(b, p);
+                    if (p >= b.size() || b[p] == '}') { ++p; break; }
+                    if (b[p] == ',') { ++p; continue; }
+                    auto key = jscan::read_str(b, p);
+                    jscan::skip_ws(b, p);
+                    if (p < b.size() && b[p] == ':') ++p;
+                    jscan::skip_ws(b, p);
+                    if (key == "user_id" || key == "proxy_wallet" || key == "proxyWallet" || key == "user_address" || key == "user" || key == "wallet" || key == "address") {
+                        auto v = to_lower_ascii(trim_sv(jscan::read_str(b, p)));
+                        if (v.size() == 42 && v[0] == '0' && v[1] == 'x') addr = v;
+                    }
+                    else if (key == "user_name" || key == "userName" || key == "name" || key == "pseudonym") {
+                        auto v = trim_sv(jscan::read_str(b, p));
+                        if (!v.empty() && name.empty()) name = v;
+                    }
+                    else if (key == "pnl" || key == "total_pnl") pnl = jscan::read_num(b, p, 0.0);
+                    else if (key == "vol" || key == "volume" || key == "total_volume") vol = jscan::read_num(b, p, 0.0);
+                    else if (key == "rank") rank = static_cast<int>(jscan::read_num(b, p, static_cast<double>(rank)));
+                    else jscan::skip_val(b, p);
+                }
+                ++idx_in_pg;
+                last_pnl = pnl;
+                if (sl.collected >= per_n) return;
+                ++sl.collected;
+                if (addr.empty()) return;
+                if (name.empty()) name = addr.substr(0, 6) + "..." + addr.substr(addr.size() - 4);
+                double pv = (vol > 0.0) ? (std::round(pnl / vol * 10000.0) / 100.0) : 0.0;
+                auto it = wmap.find(addr);
+                if (it == wmap.end() || pnl > it->second.pnl) {
+                    int best_r = (it == wmap.end()) ? rank : std::min(rank, it->second.rank);
+                    wmap[addr] = {best_r, name, addr, sl.cat, pnl, vol, pv};
+                } else {
+                    it->second.rank = std::min(rank, it->second.rank);
+                }
+            });
+            if (nc.empty() || idx_in_pg == 0 || sl.collected >= per_n || (sl.ord == "PNL" && last_pnl < MIN_NET_PNL)) {
+                sl.done = true;
+            } else {
+                sl.cursor = nc;
+            }
+        }
+    }
+
+    std::vector<LbRec> lb_all;
+    lb_all.reserve(wmap.size());
+    for (auto& [a, rec] : wmap) lb_all.push_back(std::move(rec));
+    std::sort(lb_all.begin(), lb_all.end(), [](const LbRec& a, const LbRec& b) {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.pnl > b.pnl;
+    });
+
+    const int total_lb = static_cast<int>(lb_all.size());
+    const double emax_z = std::round(calc_emax_z(std::max(2, total_lb)) * 100.0) / 100.0;
+    const double fwer_z = std::round(calc_fwer_z(std::max(2, total_lb), 0.05) * 100.0) / 100.0;
+
+    std::vector<LbRec> s1_pass;
+    for (const auto& r : lb_all) {
+        if (r.pnl >= MIN_NET_PNL && r.pv >= MIN_PV_PCT) {
+            s1_pass.push_back(r);
+            if (static_cast<int>(s1_pass.size()) >= sp.top_n) break;
+        }
+    }
+    const int drop_s1 = total_lb - static_cast<int>(s1_pass.size());
+
+    // -------- STAGE 2 (TIER 1): BUY <= 7d (WITH FALLBACK) & QUICK NO-SELL >= 60% --------
+    emit_progress(0.18, "⚡ Chặng 2: Kiểm tra BUY ≤ 7d & Quick No-Sell (" + std::to_string(s1_pass.size()) + " ví)...");
+    std::vector<std::string> t1_urls, t1_keys;
+    t1_urls.reserve(s1_pass.size());
+    t1_keys.reserve(s1_pass.size());
+    for (const auto& r : s1_pass) {
+        t1_urls.push_back("https://data-api.polymarket.com/v2/activity?user=" + r.addr + "&limit=100");
+        t1_keys.push_back("v932_t1a:" + r.addr);
+    }
+    std::vector<std::string> t1_bodies;
+    http.batch_get(t1_urls, t1_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t1_bodies);
+
+    struct T1Parsed { std::vector<SlimAct> acts; double last_buy_ts = -1.0; };
+    std::vector<T1Parsed> t1_parsed(s1_pass.size());
+    std::vector<size_t> fb_idx;
+    std::vector<std::string> fb_urls, fb_keys;
+
+    for (size_t i = 0; i < s1_pass.size(); ++i) {
+        parse_activity_page(t1_bodies[i], -1.0, t1_parsed[i].acts);
+        for (const auto& a : t1_parsed[i].acts) {
+            if (a.type == "TRADE" && a.side == "BUY" && a.timestamp > t1_parsed[i].last_buy_ts) {
+                t1_parsed[i].last_buy_ts = a.timestamp;
+            }
+        }
+        bool need_fb = (t1_parsed[i].acts.size() >= 100) &&
+            (t1_parsed[i].last_buy_ts < 0.0 || (now_ts - t1_parsed[i].last_buy_ts) / 86400.0 > MAX_INACTIVE_DAYS);
+        if (need_fb) {
+            fb_idx.push_back(i);
+            fb_urls.push_back("https://data-api.polymarket.com/v2/activity?user=" + s1_pass[i].addr + "&type=TRADE&side=BUY&limit=20");
+            fb_keys.push_back("v932_t1fb:" + s1_pass[i].addr);
+        }
+    }
+    if (!fb_idx.empty()) {
+        std::vector<std::string> fb_bodies;
+        http.batch_get(fb_urls, fb_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, fb_bodies);
+        for (size_t k = 0; k < fb_idx.size(); ++k) {
+            std::vector<SlimAct> eb;
+            parse_activity_page(fb_bodies[k], -1.0, eb);
+            for (const auto& a : eb) {
+                if (a.type == "TRADE" && a.side == "BUY" && a.timestamp > t1_parsed[fb_idx[k]].last_buy_ts) {
+                    t1_parsed[fb_idx[k]].last_buy_ts = a.timestamp;
+                }
+            }
+        }
+    }
+
+    std::vector<LbRec> t1_pass;
+    for (size_t i = 0; i < s1_pass.size(); ++i) {
+        double lb = t1_parsed[i].last_buy_ts;
+        if (lb < 0.0 || (now_ts - lb) / 86400.0 > MAX_INACTIVE_DAYS) continue;
+        std::unordered_map<std::string, int> cid_sells;
+        for (const auto& a : t1_parsed[i].acts) {
+            if (a.type != "TRADE" || a.condition_id.empty()) continue;
+            auto& cnt = cid_sells[a.condition_id];
+            if (a.side == "SELL") ++cnt;
+        }
+        if (cid_sells.size() >= 10) {
+            int zs = 0;
+            for (const auto& [c, cnt] : cid_sells) if (cnt == 0) ++zs;
+            if (100.0 * static_cast<double>(zs) / static_cast<double>(cid_sells.size()) < QUICK_NO_SELL_PCT) continue;
+        }
+        t1_pass.push_back(s1_pass[i]);
+    }
+    const int drop_t1 = static_cast<int>(s1_pass.size()) - static_cast<int>(t1_pass.size());
+
+    // -------- STAGE 3 (TIER 2): ALL 4 SETTLED STATUSES IN 1 PARALLEL HTTP/2 WAVE --------
+    emit_progress(0.38, "⚡ Chặng 3: Soi 4 trạng thái kèo đóng & chặn Bot 30d (" + std::to_string(t1_pass.size()) + " ví)...");
+    const std::string win_tag = "w" + std::to_string(sp.window_days);
+    std::vector<std::string> t2_urls, t2_keys;
+    t2_urls.reserve(t1_pass.size() * 4);
+    t2_keys.reserve(t1_pass.size() * 4);
+    for (const auto& r : t1_pass) {
+        for (int s = 0; s < 4; ++s) {
+            std::string u = "https://data-api.polymarket.com/v2/positions?user=" + r.addr +
+                            "&status=" + std::string(SETTLED_STATUSES[s]) + "&limit=500";
+            if (s == 0) u += "&sort_by=TIMESTAMP&sort_direction=DESC";
+            t2_urls.push_back(u);
+            t2_keys.push_back("v932_t2_" + win_tag + "_" + std::to_string(s) + ":" + r.addr);
+        }
+    }
+    std::vector<std::string> t2_bodies;
+    http.batch_get(t2_urls, t2_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t2_bodies);
+
+    struct T2State {
+        LbRec lb;
+        std::vector<SlimPos> st_rows[4];
+        PageMeta st_meta[4];
+        bool rejected = false;
+        std::string rej_code;
+        std::vector<SlimPos> settled_all;
+        std::vector<SlimPos> open_all;
+        std::vector<SlimAct> act_all;
+        bool sells_complete = true;
+    };
+    std::vector<T2State> t3_list;
+
+    for (size_t i = 0; i < t1_pass.size(); ++i) {
+        T2State st;
+        st.lb = t1_pass[i];
+        bool any_more = false;
+        std::unordered_map<std::string, std::pair<int, const SlimPos*>> dmap;
+        for (int s = 0; s < 4; ++s) {
+            double st_stop = (s == 0) ? stop_ts : -1.0;
+            st.st_meta[s] = parse_positions_page(t2_bodies[i * 4 + s], SETTLED_STATUSES[s], st_stop, st.st_rows[s]);
+            if (st.st_meta[s].has_more && !st.st_meta[s].stopped && !st.st_meta[s].next_cursor.empty()) any_more = true;
+        }
+        for (int s = 0; s < 4; ++s) {
+            int pr = status_priority(SETTLED_STATUSES[s]);
+            for (const auto& p : st.st_rows[s]) {
+                std::string dk = !p.token_id.empty() ? ("tk:" + p.token_id) : ("co:" + p.condition_id + "|" + p.outcome_norm);
+                auto it = dmap.find(dk);
+                if (it == dmap.end() || pr > it->second.first) dmap[dk] = {pr, &p};
+            }
+        }
+        std::vector<SlimPos> uniq;
+        uniq.reserve(dmap.size());
+        double net_pnl = 0.0;
+        for (const auto& [k, prp] : dmap) {
+            uniq.push_back(*prp.second);
+            net_pnl += prp.second->realized_pnl + (prp.second->has_unrealized ? prp.second->unrealized_pnl : 0.0);
+        }
+        if (count_unique_markets_30d(uniq, now_ts) > MAX_MARKETS_30D) continue;
+        if (!any_more && static_cast<int>(uniq.size()) < MIN_MARKETS) continue;
+        if (!any_more && net_pnl <= 0.0) continue;
+        for (int s = 0; s < 4; ++s) {
+            st.settled_all.insert(st.settled_all.end(), st.st_rows[s].begin(), st.st_rows[s].end());
+        }
+        t3_list.push_back(std::move(st));
+    }
+    const int drop_t2 = static_cast<int>(t1_pass.size()) - static_cast<int>(t3_list.size());
+
+    // -------- STAGE 4 (TIER 3): PARALLEL PAGINATION + OPEN + BUY/SELL/SPLIT/MERGE ACTIVITY --------
+    emit_progress(0.58, "🔬 Chặng 4: Kiểm toán sâu 4 Lưới & Activity (" + std::to_string(t3_list.size()) + " ví)...");
+
+    // 4a. Paginate remaining settled pages in parallel waves (up to 9 extra pages)
+    for (int pg = 1; pg <= 9; ++pg) {
+        struct Job { size_t wi; int st_idx; };
+        std::vector<Job> jobs;
+        std::vector<std::string> urls, keys;
+        for (size_t i = 0; i < t3_list.size(); ++i) {
+            auto& w = t3_list[i];
+            if (w.rejected) continue;
+            for (int s = 0; s < 4; ++s) {
+                auto& m = w.st_meta[s];
+                if (m.has_more && !m.stopped && !m.next_cursor.empty()) {
+                    std::string u = "https://data-api.polymarket.com/v2/positions?user=" + w.lb.addr +
+                                    "&status=" + std::string(SETTLED_STATUSES[s]);
+                    if (s == 0) u += "&sort_by=TIMESTAMP&sort_direction=DESC";
+                    u += "&cursor=" + http.url_encode(m.next_cursor);
+                    jobs.push_back({i, s});
+                    urls.push_back(u);
+                    keys.push_back("v932_t3p_" + win_tag + "_" + std::to_string(s) + "_" + std::to_string(pg) + ":" + w.lb.addr + ":" + m.next_cursor.substr(0, 12));
+                }
+            }
+        }
+        if (jobs.empty()) break;
+        std::vector<std::string> bodies;
+        http.batch_get(urls, keys, &cache, static_cast<int64_t>(now_ts), sp.streams, bodies);
+        for (size_t k = 0; k < jobs.size(); ++k) {
+            auto& w = t3_list[jobs[k].wi];
+            int s = jobs[k].st_idx;
+            std::vector<SlimPos> more;
+            double st_stop = (s == 0) ? stop_ts : -1.0;
+            w.st_meta[s] = parse_positions_page(bodies[k], SETTLED_STATUSES[s], st_stop, more);
+            w.settled_all.insert(w.settled_all.end(), more.begin(), more.end());
+            if (count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) { w.rejected = true; w.rej_code = "BOT_30D"; }
+            else if (static_cast<int>(w.settled_all.size()) > MAX_MARKETS_WINDOW) { w.rejected = true; w.rej_code = "WINDOW_CAP"; }
+        }
+    }
+    // Check if any wallet still has truncated settled pages after 9 extra pages
+    for (auto& w : t3_list) {
+        if (w.rejected) continue;
+        for (int s = 0; s < 4; ++s) {
+            if (w.st_meta[s].has_more && !w.st_meta[s].stopped && !w.st_meta[s].next_cursor.empty()) {
+                w.rejected = true; w.rej_code = "WINDOW_CAP"; break;
+            }
+        }
+        if (!w.rejected && count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) {
+            w.rejected = true; w.rej_code = "BOT_30D";
+        }
+    }
+
+    // 4b. Parallel wave for OPEN (up to 3 pages) + SELL (8 pages) + BUY (8 pages) + SPLIT (2 pages) + MERGE (2 pages)
+    enum StreamKind { SK_OPEN = 0, SK_SELL = 1, SK_BUY = 2, SK_SPLIT = 3, SK_MERGE = 4 };
+    struct StreamState { std::string cursor; bool active = false; int pages = 0; int max_pages = 0; };
+    std::vector<std::array<StreamState, 5>> streams(t3_list.size());
+    for (size_t i = 0; i < t3_list.size(); ++i) {
+        if (t3_list[i].rejected) continue;
+        streams[i][SK_OPEN]  = {"", true, 0, 3};
+        streams[i][SK_SELL]  = {"", true, 0, MAX_ACT_PAGES};
+        streams[i][SK_BUY]   = {"", true, 0, MAX_ACT_PAGES};
+        streams[i][SK_SPLIT] = {"", true, 0, 2};
+        streams[i][SK_MERGE] = {"", true, 0, 2};
+    }
+
+    const std::string start_q = (stop_ts > 0.0) ? ("&start=" + std::to_string(static_cast<int64_t>(stop_ts))) : "";
+    for (int wave = 0; wave < MAX_ACT_PAGES; ++wave) {
+        struct SJob { size_t wi; int sk; };
+        std::vector<SJob> jobs;
+        std::vector<std::string> urls, keys;
+        for (size_t i = 0; i < t3_list.size(); ++i) {
+            if (t3_list[i].rejected) continue;
+            const std::string& addr = t3_list[i].lb.addr;
+            for (int sk = 0; sk < 5; ++sk) {
+                auto& ss = streams[i][sk];
+                if (!ss.active || ss.pages >= ss.max_pages) continue;
+                std::string u;
+                if (sk == SK_OPEN) {
+                    u = "https://data-api.polymarket.com/v2/positions?user=" + addr + "&status=OPEN";
+                    if (ss.pages == 0) u += "&limit=500"; else u += "&cursor=" + http.url_encode(ss.cursor);
+                } else {
+                    u = "https://data-api.polymarket.com/v2/activity?user=" + addr;
+                    if (sk == SK_SELL) u += "&type=TRADE&side=SELL" + start_q;
+                    else if (sk == SK_BUY) u += "&type=TRADE&side=BUY" + start_q;
+                    else if (sk == SK_SPLIT) u += "&type=SPLIT" + start_q;
+                    else u += "&type=MERGE" + start_q;
+                    if (ss.pages == 0) u += "&limit=500"; else u += "&cursor=" + http.url_encode(ss.cursor);
+                }
+                jobs.push_back({i, sk});
+                urls.push_back(u);
+                keys.push_back("v932_s" + std::to_string(sk) + "_" + win_tag + "_p" + std::to_string(ss.pages) + ":" + addr + ":" + ss.cursor.substr(0, 12));
+            }
+        }
+        if (jobs.empty()) break;
+        std::vector<std::string> bodies;
+        http.batch_get(urls, keys, &cache, static_cast<int64_t>(now_ts), sp.streams, bodies);
+        for (size_t k = 0; k < jobs.size(); ++k) {
+            size_t wi = jobs[k].wi;
+            int sk = jobs[k].sk;
+            auto& ss = streams[wi][sk];
+            ss.pages += 1;
+            PageMeta pm;
+            if (sk == SK_OPEN) {
+                pm = parse_positions_page(bodies[k], "OPEN", -1.0, t3_list[wi].open_all);
+            } else {
+                pm = parse_activity_page(bodies[k], stop_ts, t3_list[wi].act_all);
+            }
+            bool cont = pm.has_more && !pm.stopped && !pm.next_cursor.empty() && pm.next_cursor != ss.cursor;
+            if (cont && ss.pages < ss.max_pages) {
+                ss.cursor = pm.next_cursor;
+            } else {
+                if (sk == SK_SELL && cont) t3_list[wi].sells_complete = false;
+                ss.active = false;
+            }
+        }
+    }
+
+    // 4c. Build Canonical Ledger & Evaluate Exact 4 Gates
+    emit_progress(0.93, "⚡ Chấm 4 Lưới chuẩn v9.3.2 (Event-Z Weather + Hold + ZeroSell)...");
+    struct CandOut {
+        LbRec lb;
+        EvalResult ev;
+        bool rejected = false;
+        std::string rej_code;
+    };
+    std::vector<CandOut> cands, all_t3;
+    for (auto& w : t3_list) {
+        if (w.rejected) {
+            if (dump_all_t3) all_t3.push_back({w.lb, EvalResult{}, true, w.rej_code});
+            continue;
+        }
+        std::vector<SlimPos> full_pos = w.settled_all;
+        full_pos.insert(full_pos.end(), w.open_all.begin(), w.open_all.end());
+        if (count_unique_markets_30d(full_pos, now_ts) > MAX_MARKETS_30D) {
+            if (dump_all_t3) all_t3.push_back({w.lb, EvalResult{}, true, "BOT_30D"});
+            continue;
+        }
+        auto ledger = build_ledger(full_pos, w.act_all, w.sells_complete, sp.window_days, now_ts);
+        bool w_weather = is_weather || (w.lb.primary_market == "WEATHER");
+        EvalResult ev = evaluate_v932(ledger, w_weather, emax_z, w.sells_complete, now_ts);
+        if (dump_all_t3) all_t3.push_back({w.lb, ev, false, ""});
+        if (ev.gates >= 3) cands.push_back({w.lb, ev, false, ""});
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const CandOut& a, const CandOut& b) {
+        if (a.ev.gates != b.ev.gates) return a.ev.gates > b.ev.gates;
+        if (std::fabs(a.ev.deflated_z - b.ev.deflated_z) > 1e-6) return a.ev.deflated_z > b.ev.deflated_z;
+        return a.ev.roi_pct > b.ev.roi_pct;
+    });
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    int pass4 = 0, pass3 = 0;
+    for (const auto& c : cands) { if (c.ev.gates == 4) ++pass4; else ++pass3; }
+
+    auto jesc = [](std::string_view s) {
+        std::string o; o.reserve(s.size() + 8);
+        for (char c : s) {
+            if (c == '"') o += "\\\"";
+            else if (c == '\\') o += "\\\\";
+            else if (c == '\n' || c == '\r' || c == '\t') o += ' ';
+            else o += c;
+        }
+        return o;
+    };
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3);
+    oss << "{\"type\":\"result\",\"engine\":\"Polymarket Pro v9.3.2 Exact Parity (C++23 HTTP/2 Multiplex)\","
+        << "\"elapsed\":" << elapsed << ",\"total_lb\":" << total_lb
+        << ",\"drop_s1\":" << drop_s1 << ",\"drop_t1\":" << drop_t1 << ",\"drop_t2\":" << drop_t2
+        << ",\"t3_audited\":" << t3_list.size() << ",\"pass4\":" << pass4 << ",\"pass3\":" << pass3
+        << ",\"emax_z\":" << emax_z << ",\"fwer_z\":" << fwer_z
+        << ",\"rate_429\":" << http.rate_429 << ",\"http_calls\":" << http.http_calls
+        << ",\"cache_hits\":" << http.cache_hits << ",\"cached\":" << cache.count()
+        << ",\"candidates\":[";
+
+    const auto& emit_list = dump_all_t3 ? all_t3 : cands;
+    for (size_t i = 0; i < emit_list.size(); ++i) {
+        const auto& c = emit_list[i];
+        if (i) oss << ",";
+        oss << "{\"addr\":\"" << c.lb.addr << "\",\"name\":\"" << jesc(c.lb.name)
+            << "\",\"primary_market\":\"" << c.lb.primary_market
+            << "\",\"reject\":\"" << c.rej_code
+            << "\",\"gates\":" << c.ev.gates
+            << ",\"alpha\":" << std::max(0.0, 50.0 + c.ev.deflated_z * 15.0)
+            << ",\"pnl\":" << c.ev.tot_pnl << ",\"cost\":" << c.ev.tot_cost
+            << ",\"roi\":" << c.ev.roi_pct << ",\"edge\":" << c.ev.cap_edge_pct
+            << ",\"z\":" << c.ev.z_score << ",\"deflated_z\":" << c.ev.deflated_z
+            << ",\"ex5\":" << c.ev.ex_top5 << ",\"ex5_pct\":" << c.ev.ex_top5_pct
+            << ",\"core\":" << c.ev.core_pct << ",\"high_fav\":" << c.ev.high_fav_pct
+            << ",\"nosell\":" << c.ev.zero_sell_pct << ",\"redeem\":" << c.ev.redeem_pnl_pct
+            << ",\"med_hold\":" << c.ev.med_hold << ",\"live_cap\":" << c.ev.live_cap_pct
+            << ",\"pnl30\":" << c.ev.pnl_30d << ",\"roi30\":" << c.ev.roi_30d << ",\"n30\":" << c.ev.n_30d
+            << ",\"med_pos\":" << c.ev.med_pos << ",\"hedge\":" << c.ev.hedged_pct
+            << ",\"open_pnl\":" << c.ev.open_pnl
+            << ",\"events\":" << c.ev.n_events << ",\"n_matched\":" << c.ev.n_matched
+            << ",\"m30\":" << c.ev.markets_30d
+            << ",\"st_pos\":" << c.ev.streak_pos << ",\"st_tot\":" << c.ev.streak_tot
+            << ",\"wf_pos\":" << c.ev.wf_pos << ",\"wf_tot\":" << c.ev.wf_tot
+            << ",\"warnings\":\"" << jesc(c.ev.flags) << "\"}";
+    }
+    oss << "]}\n";
+    std::string out = oss.str();
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    std::fflush(stdout);
+}
+
+} // namespace v932

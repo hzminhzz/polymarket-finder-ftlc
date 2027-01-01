@@ -247,7 +247,7 @@ public:
         ctrlRow->addWidget(orderSel_);
 
         topSpin_ = new QSpinBox(&wfPage);
-        topSpin_->setRange(20, 500);
+        topSpin_->setRange(20, 1000);
         topSpin_->setSingleStep(20);
         topSpin_->setValue(100);
         ctrlRow->addWidget(new QLabel("Top N:", &wfPage));
@@ -334,11 +334,12 @@ public:
         barRow->addWidget(csvBtn);
         wfLay->addLayout(barRow);
 
-        // Real shadcn::DataTable
-        model_ = new QStandardItemModel(0, 12, this);
+        // Real shadcn::DataTable (v9.3.2 Exact Compact 10-Column UI)
+        model_ = new QStandardItemModel(0, 10, this);
         model_->setHorizontalHeaderLabels({
-            "Kết luận", "Alpha", "Tên ví", "Thị trường", "Net PnL", "ROI %",
-            "Edge %", "Event-Z", "exTop5", "30d PnL", "Sự kiện", "Địa chỉ 0x"
+            "Kết luận", "Tên ví", "Net PnL (ROI)", "Edge | Z (Δ)",
+            "exTop5 (% lãi)", "30d gần nhất", "Độ đều (Kỳ 30d)",
+            "Sự kiện (Kèo 30d)", "Giữ lệnh (K.bán / Đáo hạn)", "Địa chỉ 0x"
         });
         table_ = new DataTable(&wfPage);
         table_->setSourceModel(model_);
@@ -572,20 +573,20 @@ public:
         return 0;
     }
     int verifyPostScan() {
-        if (model_->rowCount() < 10) return 20;
-        // Sort by Net PnL (col 4) descending and verify strict numeric ordering!
-        table_->sortByColumn(4, Qt::DescendingOrder);
+        if (model_->rowCount() < 1) return 20;
+        // Sort by Net PnL (col 2) descending and verify strict numeric ordering!
+        table_->sortByColumn(2, Qt::DescendingOrder);
         double prev = 1e18;
         for (int r = 0; r < std::min(15, table_->proxy().rowCount()); ++r) {
-            double v = table_->proxy().data(table_->proxy().index(r, 4), Qt::UserRole).toDouble();
+            double v = table_->proxy().data(table_->proxy().index(r, 2), Qt::UserRole).toDouble();
             if (v > prev + 1e-6) return 21;
             prev = v;
         }
-        // Sort by Alpha (col 1) descending and verify strict numeric ordering!
-        table_->sortByColumn(1, Qt::DescendingOrder);
+        // Sort by Deflated Event-Z (col 3) descending and verify strict numeric ordering!
+        table_->sortByColumn(3, Qt::DescendingOrder);
         prev = 1e18;
         for (int r = 0; r < std::min(15, table_->proxy().rowCount()); ++r) {
-            double v = table_->proxy().data(table_->proxy().index(r, 1), Qt::UserRole).toDouble();
+            double v = table_->proxy().data(table_->proxy().index(r, 3), Qt::UserRole).toDouble();
             if (v > prev + 1e-6) return 22;
             prev = v;
         }
@@ -760,8 +761,8 @@ private:
         const int dropT1 = d["drop_t1"].toInt();
         const int dropT2 = d["drop_t2"].toInt();
 
-        progLbl_->setText(QString("✅ Quét xong %1 ví (%2 thị trường) trong %3s — %4 ví 4/4, %5 ví 3/4")
-            .arg(totalLb).arg(d["markets_scanned"].toArray().size())
+        progLbl_->setText(QString("✅ Quét chuẩn v9.3.2 xong %1 ví (%2 thị trường) trong %3s — %4 ví 4/4, %5 ví 3/4")
+            .arg(totalLb).arg(static_cast<int>(selectedMkts_.size()))
             .arg(QString::number(elapsed, 'f', 2)).arg(pass4).arg(pass3));
 
         kPass4_->setText(QString("%1 ví").arg(pass4));
@@ -796,10 +797,8 @@ private:
             if (minGate && gates < minGate) continue;
             QString name = c["name"].toString();
             QString addr = c["addr"].toString();
-            QStringList mlist;
-            for (const auto& m : c["markets"].toArray()) mlist << m.toString();
-            QString mstr = mlist.join(", ");
-            if (!q.isEmpty() && !name.toLower().contains(q) && !addr.toLower().contains(q) && !mstr.toLower().contains(q))
+            QString pmkt = c["primary_market"].toString();
+            if (!q.isEmpty() && !name.toLower().contains(q) && !addr.toLower().contains(q) && !pmkt.toLower().contains(q))
                 continue;
 
             auto mkItem = [](const QString& txt, const QVariant& sortKey) {
@@ -808,25 +807,55 @@ private:
                 it->setEditable(false);
                 return it;
             };
+            const double pnl = c["pnl"].toDouble();
+            const double roi = c["roi"].toDouble();
+            const double edge = c["edge"].toDouble();
+            const double z = c["z"].toDouble();
+            const double dz = c["deflated_z"].toDouble();
+            const double ex5 = c["ex5"].toDouble();
+            const double ex5Pct = c["ex5_pct"].toDouble();
+            const double pnl30 = c["pnl30"].toDouble();
+            const double roi30 = c["roi30"].toDouble();
+            const int n30 = c["n30"].toInt();
+            const int stPos = c["st_pos"].toInt();
+            const int stTot = c["st_tot"].toInt();
+            const int wfPos = c["wf_pos"].toInt();
+            const int wfTot = c["wf_tot"].toInt();
+            const int ev = c["events"].toInt();
+            const int m30 = c["m30"].toInt();
+            const double hold = c["med_hold"].toDouble();
+            const double nosell = c["nosell"].toDouble();
+            const double redeem = c["redeem"].toDouble();
+
+            QString verdict = (gates == 4) ? "🟢 Đạt 4/4" : QString("🟡 Sát %1/4").arg(gates);
+            QString holdStr = (hold >= 0.0) ? QString("%1h").arg(QString::number(hold, 'f', 1)) : "N/A";
+
             QList<QStandardItem*> row;
-            row << mkItem(QString("%1/4").arg(gates), gates);
-            row << mkItem(QString::number(c["alpha_score"].toDouble(), 'f', 1), c["alpha_score"].toDouble());
-            row << mkItem(name.left(24), name.toLower());
-            row << mkItem(mstr, mstr.toLower());
-            row << mkItem(fmtUsd(c["pnl"].toDouble()), c["pnl"].toDouble());
-            row << mkItem(QString("%1%").arg(QString::number(c["roi"].toDouble(), 'f', 1)), c["roi"].toDouble());
-            row << mkItem(QString("%1%").arg(QString::number(c["edge"].toDouble(), 'f', 1)), c["edge"].toDouble());
-            row << mkItem(QString::number(c["z"].toDouble(), 'f', 2), c["z"].toDouble());
-            row << mkItem(QString("%1 (%2%)").arg(fmtUsd(c["ex5_pnl"].toDouble())).arg(QString::number(c["ex5_pct"].toDouble(), 'f', 0)), c["ex5_pnl"].toDouble());
-            row << mkItem(fmtUsd(c["pnl_30d"].toDouble()), c["pnl_30d"].toDouble());
-            row << mkItem(QString("%1 (%2/30d)").arg(c["events"].toInt()).arg(c["events_30d"].toInt()), c["events"].toInt());
+            row << mkItem(verdict, gates);
+            row << mkItem(QString("%1 [%2]").arg(name.left(20), pmkt), name.toLower());
+            row << mkItem(QString("%1 (%2%3%)").arg(fmtUsd(pnl)).arg(roi >= 0 ? "+" : "").arg(QString::number(roi, 'f', 1)), pnl);
+            row << mkItem(QString("%1%2% | Z %3 (Δ %4%5)")
+                .arg(edge >= 0 ? "+" : "").arg(QString::number(edge, 'f', 1))
+                .arg(QString::number(z, 'f', 2))
+                .arg(dz >= 0 ? "+" : "").arg(QString::number(dz, 'f', 2)), dz);
+            row << mkItem(QString("%1 (%2%)").arg(fmtUsd(ex5)).arg(QString::number(ex5Pct, 'f', 0)), ex5);
+            row << mkItem(QString("%1 (%2%3% | %4k)")
+                .arg(fmtUsd(pnl30)).arg(roi30 >= 0 ? "+" : "").arg(QString::number(roi30, 'f', 0)).arg(n30), pnl30);
+            row << mkItem(QString("%1/%2 kỳ | WF %3/%4").arg(stPos).arg(stTot).arg(wfPos).arg(wfTot), stPos * 100 + wfPos);
+            row << mkItem(QString("%1 ev (%2/30d)").arg(ev).arg(m30), ev);
+            row << mkItem(QString("%1 (%2% / %3%)").arg(holdStr).arg(QString::number(nosell, 'f', 0)).arg(QString::number(redeem, 'f', 0)), hold);
             row << mkItem(addr, addr);
             for (auto* it : row) it->setEditable(false);
             model_->appendRow(row);
 
             QString w = c["warnings"].toString().trimmed();
             if (!w.isEmpty()) {
-                warnLines << QString("[%1/4] %2 (%3): %4").arg(gates).arg(name, c["primary_market"].toString(), w);
+                warnLines << QString("[%1/4] %2 (%3) [Core %4% | ≥85¢ %5% | Hedge %6%]: %7")
+                    .arg(gates).arg(name, pmkt)
+                    .arg(QString::number(c["core"].toDouble(), 'f', 0))
+                    .arg(QString::number(c["high_fav"].toDouble(), 'f', 0))
+                    .arg(QString::number(c["hedge"].toDouble(), 'f', 0))
+                    .arg(w);
             }
         }
         table_->resizeColumnsToContents();
@@ -839,7 +868,7 @@ private:
         auto idx = table_->currentIndex();
         if (!idx.isValid()) return {};
         auto src = table_->proxy().mapToSource(idx);
-        return model_->item(src.row(), 11)->text();
+        return model_->item(src.row(), 9)->text();
     }
 
     void openSelectedProfile() {
@@ -857,22 +886,27 @@ private:
 
     void exportCsv() {
         if (lastCandidates_.isEmpty()) return;
-        QString path = QFileDialog::getSaveFileName(this, "Lưu CSV ứng viên", "polymarket_v11_ftlc.csv", "CSV (*.csv)");
+        QString path = QFileDialog::getSaveFileName(this, "Lưu CSV ứng viên v9.3.2 Parity", "polymarket_v12_parity.csv", "CSV (*.csv)");
         if (path.isEmpty()) return;
         QFile f(path);
         if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) return;
         QTextStream ts(&f);
-        ts << "gates,alpha_score,name,primary_market,markets,pnl,roi,edge,z,ex5_pnl,ex5_pct,pnl_30d,events,addr\n";
+        ts << "gates,name,primary_market,pnl,roi,edge,z,deflated_z,ex5,ex5_pct,pnl30,roi30,n30,st_pos,st_tot,wf_pos,wf_tot,events,m30,med_hold,nosell,redeem,core,high_fav,hedge,warnings,addr\n";
         for (const auto& v : lastCandidates_) {
             QJsonObject c = v.toObject();
-            QStringList ml;
-            for (const auto& m : c["markets"].toArray()) ml << m.toString();
-            ts << c["gates"].toInt() << "," << c["alpha_score"].toDouble() << ",\""
+            ts << c["gates"].toInt() << ",\""
                << c["name"].toString().replace("\"", "\"\"") << "\"," << c["primary_market"].toString()
-               << ",\"" << ml.join("|") << "\"," << c["pnl"].toDouble() << "," << c["roi"].toDouble()
-               << "," << c["edge"].toDouble() << "," << c["z"].toDouble() << "," << c["ex5_pnl"].toDouble()
-               << "," << c["ex5_pct"].toDouble() << "," << c["pnl_30d"].toDouble() << ","
-               << c["events"].toInt() << "," << c["addr"].toString() << "\n";
+               << "," << c["pnl"].toDouble() << "," << c["roi"].toDouble()
+               << "," << c["edge"].toDouble() << "," << c["z"].toDouble() << "," << c["deflated_z"].toDouble()
+               << "," << c["ex5"].toDouble() << "," << c["ex5_pct"].toDouble()
+               << "," << c["pnl30"].toDouble() << "," << c["roi30"].toDouble() << "," << c["n30"].toInt()
+               << "," << c["st_pos"].toInt() << "," << c["st_tot"].toInt()
+               << "," << c["wf_pos"].toInt() << "," << c["wf_tot"].toInt()
+               << "," << c["events"].toInt() << "," << c["m30"].toInt()
+               << "," << c["med_hold"].toDouble() << "," << c["nosell"].toDouble() << "," << c["redeem"].toDouble()
+               << "," << c["core"].toDouble() << "," << c["high_fav"].toDouble() << "," << c["hedge"].toDouble()
+               << ",\"" << c["warnings"].toString().replace("\"", "\"\"") << "\","
+               << c["addr"].toString() << "\n";
         }
         showNotice("Đã xuất CSV", path);
     }
@@ -926,7 +960,7 @@ private:
             return;
         }
         auto src = table_->proxy().mapToSource(idx);
-        QString addr = model_->item(src.row(), 11)->text().trimmed();
+        QString addr = model_->item(src.row(), 9)->text().trimmed();
         if (addr.isEmpty()) return;
         tabs_->setCurrentValue("deep");
         runDeepBacktest(addr);

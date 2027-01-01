@@ -1761,6 +1761,7 @@ static void run_clob_scan(int limit, Http2Reactor& http) {
 }
 
 #include "pm_deep_backtest.hpp"
+#include "pm_v932_parity.hpp"
 
 int main(int argc, char** argv) {
     DynLibs lib;
@@ -1774,6 +1775,7 @@ int main(int argc, char** argv) {
     bool daemon = false;
     bool only_geoblock = false;
     bool only_clob = false;
+    bool dump_all_t3 = false;
     std::string analyze_addr;
     int analyze_lag = 300;
     double analyze_slip = 50.0;
@@ -1784,6 +1786,7 @@ int main(int argc, char** argv) {
         if (a == "--daemon") daemon = true;
         else if (a == "--geoblock") only_geoblock = true;
         else if (a == "--clob-scan") only_clob = true;
+        else if (a == "--dump-all-t3") dump_all_t3 = true;
         else if (a == "--analyze" && i + 1 < argc) analyze_addr = argv[++i];
         else if (a == "--lag" && i + 1 < argc) analyze_lag = std::atoi(argv[++i]);
         else if (a == "--slip" && i + 1 < argc) analyze_slip = std::atof(argv[++i]);
@@ -1824,7 +1827,7 @@ int main(int argc, char** argv) {
     }
 
     if (!daemon) {
-        run_scan(sp, http, cache);
+        v932::run_scan_v932(sp, http, cache, dump_all_t3);
         return 0;
     }
 
@@ -1901,7 +1904,7 @@ int main(int argc, char** argv) {
                 csp.window_days = std::atoi(parts[5].c_str());
                 csp.streams = std::atoi(parts[6].c_str());
                 csp.merge_vol = (std::atoi(parts[7].c_str()) != 0);
-                run_scan(csp, http, cache);
+                v932::run_scan_v932(csp, http, cache, false);
             }
         }
     }
