@@ -427,17 +427,20 @@ struct TwoLayerCache {
     void* db = nullptr;
     int64_t ttl_sec = ENGINE_CFG.cache_ttl_sec;
     static constexpr size_t MAX_RAM_ENTRIES = 2500;
-    struct RamEntry { int64_t ts; std::string zblob; }; // zlib-compressed! (~8-10x smaller RAM)
+    static constexpr size_t MAX_RAM_BYTES = 160u * 1024u * 1024u;
+    struct RamEntry { int64_t ts; std::string raw; }; // uncompressed hot RAM cache: zero zlib on warm hits!
     std::unordered_map<std::string, RamEntry> ram;
+    size_t ram_bytes = 0;
 
     bool open(DynLibs* l, const std::string& path) {
         lib = l;
+        ram.reserve(1024);
         if (lib->sqlite3_open(path.c_str(), &db) != 0) {
             std::fprintf(stderr, "[cache] sqlite3_open failed for path: %s\n", path.c_str());
             db = nullptr;
             return false;
         }
-        lib->sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;", nullptr, nullptr, nullptr);
+        lib->sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA cache_size=-32768;", nullptr, nullptr, nullptr);
         lib->sqlite3_exec(db, wallet_cache_v11::sql_create, nullptr, nullptr, nullptr);
         lib->sqlite3_exec(db, scan_runs_v11::sql_create, nullptr, nullptr, nullptr);
         return true;
@@ -459,13 +462,25 @@ struct TwoLayerCache {
         return false;
     }
 
-    void ram_put(const std::string& key, int64_t ts, std::string zblob) {
-        if (ram.size() >= MAX_RAM_ENTRIES) {
-            // Simple bounded eviction to keep RAM flat on long-running daemons
-            auto it = ram.begin();
-            for (int k = 0; k < 256 && it != ram.end(); ++k) it = ram.erase(it);
+    void ram_put(const std::string& key, int64_t ts, std::string raw) {
+        auto existing = ram.find(key);
+        if (existing != ram.end()) {
+            ram_bytes -= existing->second.raw.size();
+            ram_bytes += raw.size();
+            existing->second.ts = ts;
+            existing->second.raw = std::move(raw);
+            return;
         }
-        ram[key] = {ts, std::move(zblob)};
+        while (ram.size() >= MAX_RAM_ENTRIES || (ram_bytes + raw.size() > MAX_RAM_BYTES && !ram.empty())) {
+            auto it = ram.begin();
+            for (int k = 0; k < 256 && it != ram.end(); ++k) {
+                ram_bytes -= it->second.raw.size();
+                it = ram.erase(it);
+                if (ram.size() < MAX_RAM_ENTRIES && ram_bytes + raw.size() <= MAX_RAM_BYTES) break;
+            }
+        }
+        ram_bytes += raw.size();
+        ram.emplace(key, RamEntry{ts, std::move(raw)});
     }
 
     bool get(const std::string& key, int64_t now_ts, std::string& out, int64_t custom_ttl = -1) {
@@ -473,8 +488,10 @@ struct TwoLayerCache {
         auto it = ram.find(key);
         if (it != ram.end()) {
             if (now_ts - it->second.ts <= eff_ttl) {
-                if (decompress_blob(it->second.zblob.data(), it->second.zblob.size(), out)) return true;
+                out = it->second.raw;
+                return true;
             }
+            ram_bytes -= it->second.raw.size();
             ram.erase(it);
         }
         if (!db) return false;
@@ -488,7 +505,7 @@ struct TwoLayerCache {
                 const void* blob = lib->sqlite3_column_blob(stmt, 1);
                 int blen = lib->sqlite3_column_bytes(stmt, 1);
                 if (blob && blen > 4 && decompress_blob(blob, static_cast<size_t>(blen), out)) {
-                    ram_put(key, ts, std::string(static_cast<const char*>(blob), static_cast<size_t>(blen)));
+                    ram_put(key, ts, out);
                     ok = true;
                 }
             }
@@ -502,6 +519,8 @@ struct TwoLayerCache {
         if (db) lib->sqlite3_exec(db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
         std::vector<unsigned char> buf;
         for (const auto& [k, v] : items) {
+            ram_put(k, now_ts, v);
+            if (!db) continue;
             unsigned long bound = lib->compressBound(static_cast<unsigned long>(v.size()));
             buf.resize(4 + bound);
             uint32_t raw_len = static_cast<uint32_t>(v.size());
@@ -510,16 +529,13 @@ struct TwoLayerCache {
             if (lib->compress2(buf.data() + 4, &comp_len,
                                reinterpret_cast<const unsigned char*>(v.data()), static_cast<unsigned long>(v.size()), 1) == 0) {
                 size_t total = 4 + comp_len;
-                ram_put(k, now_ts, std::string(reinterpret_cast<const char*>(buf.data()), total));
-                if (db) {
-                    void* stmt = nullptr;
-                    if (lib->sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO wallet_cache_v11(k, ts, data) VALUES(?, ?, ?)", -1, &stmt, nullptr) == 0) {
-                        lib->sqlite3_bind_text(stmt, 1, k.c_str(), static_cast<int>(k.size()), nullptr);
-                        lib->sqlite3_bind_int64(stmt, 2, now_ts);
-                        lib->sqlite3_bind_blob(stmt, 3, buf.data(), static_cast<int>(total), nullptr);
-                        lib->sqlite3_step(stmt);
-                        lib->sqlite3_finalize(stmt);
-                    }
+                void* stmt = nullptr;
+                if (lib->sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO wallet_cache_v11(k, ts, data) VALUES(?, ?, ?)", -1, &stmt, nullptr) == 0) {
+                    lib->sqlite3_bind_text(stmt, 1, k.c_str(), static_cast<int>(k.size()), nullptr);
+                    lib->sqlite3_bind_int64(stmt, 2, now_ts);
+                    lib->sqlite3_bind_blob(stmt, 3, buf.data(), static_cast<int>(total), nullptr);
+                    lib->sqlite3_step(stmt);
+                    lib->sqlite3_finalize(stmt);
                 }
             }
         }
@@ -539,6 +555,7 @@ struct TwoLayerCache {
 
     void clear() {
         ram.clear();
+        ram_bytes = 0;
         if (db) lib->sqlite3_exec(db, "DELETE FROM wallet_cache_v11;", nullptr, nullptr, nullptr);
     }
 };
@@ -1012,66 +1029,130 @@ struct Http2Reactor {
 namespace jscan {
 
 static inline void skip_ws(std::string_view s, size_t& p) {
-    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
+    const char* d = s.data();
+    const size_t n = s.size();
+    while (p < n && static_cast<unsigned char>(d[p]) <= ' ') ++p;
 }
 
 static inline std::string_view read_str(std::string_view s, size_t& p) {
-    if (p >= s.size() || s[p] != '"') return {};
+    const char* d = s.data();
+    const size_t n = s.size();
+    if (p >= n || d[p] != '"') return {};
     ++p;
-    size_t st = p;
-    while (p < s.size()) {
-        if (s[p] == '\\') { p += 2; continue; }
-        if (s[p] == '"') { std::string_view v = s.substr(st, p - st); ++p; return v; }
-        ++p;
+    const size_t st = p;
+    while (p < n) {
+        const void* q = std::memchr(d + p, '"', n - p);
+        if (!q) { p = n; return {}; }
+        size_t pos = static_cast<size_t>(static_cast<const char*>(q) - d);
+        if (pos == st || d[pos - 1] != '\\') {
+            p = pos + 1;
+            return std::string_view(d + st, pos - st);
+        }
+        size_t bs = 0;
+        size_t k = pos;
+        while (k > st && d[k - 1] == '\\') { ++bs; --k; }
+        if ((bs & 1u) == 0u) {
+            p = pos + 1;
+            return std::string_view(d + st, pos - st);
+        }
+        p = pos + 1;
     }
     return {};
 }
 
 static inline void skip_val(std::string_view s, size_t& p) {
     skip_ws(s, p);
-    if (p >= s.size()) return;
-    char c = s[p];
+    const char* d = s.data();
+    const size_t n = s.size();
+    if (p >= n) return;
+    char c = d[p];
     if (c == '"') { read_str(s, p); return; }
     if (c == '{' || c == '[') {
-        int depth = 0;
-        bool in_str = false;
-        while (p < s.size()) {
-            char ch = s[p++];
-            if (in_str) {
-                if (ch == '\\' && p < s.size()) ++p;
-                else if (ch == '"') in_str = false;
-            } else {
-                if (ch == '"') in_str = true;
-                else if (ch == '{' || ch == '[') ++depth;
-                else if (ch == '}' || ch == ']') { if (--depth == 0) return; }
+        int depth = 1;
+        ++p;
+        while (p < n) {
+            char ch = d[p];
+            if (ch == '"') {
+                read_str(s, p);
+                continue;
             }
+            ++p;
+            if (ch == '{' || ch == '[') ++depth;
+            else if (ch == '}' || ch == ']') { if (--depth == 0) return; }
         }
         return;
     }
-    while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ']' && s[p] != ' ' && s[p] != '\n' && s[p] != '\r') ++p;
+    while (p < n) {
+        char ch = d[p];
+        if (ch == ',' || ch == '}' || ch == ']' || static_cast<unsigned char>(ch) <= ' ') break;
+        ++p;
+    }
+}
+
+static inline double parse_double_fast(const char* ptr, size_t len, double def = 0.0) {
+    if (len == 0) return def;
+    size_t i = 0;
+    bool neg = false;
+    if (ptr[i] == '-') { neg = true; ++i; }
+    else if (ptr[i] == '+') { ++i; }
+    if (i >= len) return def;
+    uint64_t mant = 0;
+    int digits = 0;
+    int frac = 0;
+    bool seen_dot = false;
+    bool fallback = false;
+    for (; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(ptr[i]);
+        if (c >= '0' && c <= '9') {
+            if (digits < 15) {
+                mant = mant * 10u + static_cast<uint64_t>(c - '0');
+                ++digits;
+                if (seen_dot) ++frac;
+            } else {
+                fallback = true;
+                break;
+            }
+        } else if (c == '.' && !seen_dot) {
+            seen_dot = true;
+        } else {
+            fallback = true;
+            break;
+        }
+    }
+    if (!fallback && digits > 0) {
+        static constexpr double INV_POW10[16] = {
+            1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7,
+            1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15
+        };
+        double v = static_cast<double>(mant) * INV_POW10[frac];
+        return neg ? -v : v;
+    }
+    char buf[64];
+    size_t n = len < 63 ? len : 63;
+    std::memcpy(buf, ptr, n);
+    buf[n] = '\0';
+    return std::strtod(buf, nullptr);
 }
 
 static inline double read_num(std::string_view s, size_t& p, double def = 0.0) {
     skip_ws(s, p);
-    if (p >= s.size()) return def;
-    if (s[p] == '"') {
+    const char* d = s.data();
+    const size_t n = s.size();
+    if (p >= n) return def;
+    if (d[p] == '"') {
         auto sv = read_str(s, p);
-        if (sv.empty()) return def;
-        char buf[64];
-        size_t n = std::min<size_t>(sv.size(), 63);
-        std::memcpy(buf, sv.data(), n);
-        buf[n] = '\0';
-        return std::strtod(buf, nullptr);
+        return sv.empty() ? def : parse_double_fast(sv.data(), sv.size(), def);
     }
-    if (s[p] == 'n' || s[p] == 't' || s[p] == 'f') { skip_val(s, p); return def; }
+    char c0 = d[p];
+    if (c0 == 'n' || c0 == 't' || c0 == 'f') { skip_val(s, p); return def; }
     size_t st = p;
-    while (p < s.size() && (std::isdigit(static_cast<unsigned char>(s[p])) || s[p] == '-' || s[p] == '+' || s[p] == '.' || s[p] == 'e' || s[p] == 'E')) ++p;
+    while (p < n) {
+        char ch = d[p];
+        if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') ++p;
+        else break;
+    }
     if (p == st) return def;
-    char buf[64];
-    size_t n = std::min<size_t>(p - st, 63);
-    std::memcpy(buf, s.data() + st, n);
-    buf[n] = '\0';
-    return std::strtod(buf, nullptr);
+    return parse_double_fast(d + st, p - st, def);
 }
 
 static inline bool read_bool(std::string_view s, size_t& p) {
@@ -1086,6 +1167,7 @@ template <typename ObjCb>
 static std::string parse_data_array(std::string_view body, ObjCb&& on_obj) {
     std::string next_cursor;
     size_t p = body.find("\"data\"");
+    size_t after_data = 0;
     if (p != std::string_view::npos) {
         p = body.find('[', p);
         if (p != std::string_view::npos) {
@@ -1098,9 +1180,11 @@ static std::string parse_data_array(std::string_view body, ObjCb&& on_obj) {
                 ++p;
                 on_obj(body, p);
             }
+            after_data = p;
         }
     }
-    size_t nc = body.find("\"next_cursor\"");
+    size_t nc = body.find("\"next_cursor\"", after_data);
+    if (nc == std::string_view::npos && after_data > 0) nc = body.find("\"next_cursor\"");
     if (nc != std::string_view::npos) {
         size_t col = body.find(':', nc + 13);
         if (col != std::string_view::npos) {

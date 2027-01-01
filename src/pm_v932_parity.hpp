@@ -69,11 +69,15 @@ static inline std::string to_lower_ascii(std::string_view s) {
     return out;
 }
 
-static inline std::string trim_sv(std::string_view s) {
+static inline std::string_view trim_view(std::string_view s) {
     size_t a = 0, b = s.size();
-    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    return std::string(s.substr(a, b - a));
+    while (a < b && static_cast<unsigned char>(s[a]) <= ' ') ++a;
+    while (b > a && static_cast<unsigned char>(s[b - 1]) <= ' ') --b;
+    return s.substr(a, b - a);
+}
+
+static inline std::string trim_sv(std::string_view s) {
+    return std::string(trim_view(s));
 }
 
 static inline int status_priority(const std::string& st) {
@@ -85,16 +89,32 @@ static inline int status_priority(const std::string& st) {
     return 0;
 }
 
-// Portable UTC mktime (matches Python datetime.fromisoformat(..., UTC).timestamp())
+static inline bool parse_uint_digits(const char* p, size_t n, int& out) {
+    int v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned c = static_cast<unsigned>(static_cast<unsigned char>(p[i]) - '0');
+        if (c > 9u) return false;
+        v = v * 10 + static_cast<int>(c);
+    }
+    out = v;
+    return true;
+}
+
+// Zero-alloc portable UTC mktime (matches Python datetime.fromisoformat(..., UTC).timestamp())
 static inline double parse_iso_utc(std::string_view s) {
     if (s.size() < 10) return -1.0;
+    const char* d = s.data();
     int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
-    if (std::sscanf(std::string(s).c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &sec) < 3 &&
-        std::sscanf(std::string(s).c_str(), "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &sec) < 3) {
+    if (d[4] != '-' || d[7] != '-' ||
+        !parse_uint_digits(d, 4, Y) || !parse_uint_digits(d + 5, 2, M) || !parse_uint_digits(d + 8, 2, D)) {
         return -1.0;
     }
+    if (s.size() >= 19 && (d[10] == 'T' || d[10] == ' ') && d[13] == ':' && d[16] == ':') {
+        parse_uint_digits(d + 11, 2, h);
+        parse_uint_digits(d + 14, 2, m);
+        parse_uint_digits(d + 17, 2, sec);
+    }
     if (Y < 1970 || M < 1 || M > 12 || D < 1 || D > 31) return -1.0;
-    // Howard Hinnant civil-from-days formula (exact, zero TZ dependence on Windows & Linux)
     int y = Y - (M <= 2 ? 1 : 0);
     int era = (y >= 0 ? y : y - 399) / 400;
     unsigned yoe = static_cast<unsigned>(y - era * 400);
@@ -110,11 +130,27 @@ static inline double parse_epoch_val(std::string_view body, size_t& p) {
     if (body[p] == '"') {
         auto s = jscan::read_str(body, p);
         if (s.empty()) return -1.0;
-        // Check if numeric string
-        char* endp = nullptr;
-        std::string tmp(s);
-        double v = std::strtod(tmp.c_str(), &endp);
-        if (endp && *endp == '\0' && v > 0.0) return v > 1e11 ? v / 1000.0 : v;
+        // Fast zero-alloc ISO vs numeric check: ISO timestamps always have '-' at index 4
+        if (s.size() >= 10 && s[4] == '-') return parse_iso_utc(s);
+        bool all_num = true;
+        uint64_t int_v = 0;
+        bool seen_dot = false;
+        double frac_div = 1.0;
+        for (char ch : s) {
+            if (ch >= '0' && ch <= '9') {
+                int_v = int_v * 10u + static_cast<uint64_t>(ch - '0');
+                if (seen_dot) frac_div *= 10.0;
+            } else if (ch == '.' && !seen_dot) {
+                seen_dot = true;
+            } else {
+                all_num = false;
+                break;
+            }
+        }
+        if (all_num && int_v > 0) {
+            double v = static_cast<double>(int_v) / frac_div;
+            return v > 1e11 ? v / 1000.0 : v;
+        }
         return parse_iso_utc(s);
     }
     if (body[p] == 'n' || body[p] == 't' || body[p] == 'f') {
@@ -129,34 +165,39 @@ static inline double parse_epoch_val(std::string_view body, size_t& p) {
 // Exact port of Python EVENT_SLUG_DATE_RE:
 // ^(.+-on-(?:january|...|december)-\d{1,2}(?:-\d{4})?)(?:-.*)?$
 static inline std::string normalize_event_slug(std::string_view raw) {
-    std::string s = to_lower_ascii(trim_sv(raw));
+    std::string s = to_lower_ascii(trim_view(raw));
     if (s.empty()) return s;
-    static constexpr const char* MONTHS[12] = {
-        "-on-january-", "-on-february-", "-on-march-", "-on-april-",
-        "-on-may-", "-on-june-", "-on-july-", "-on-august-",
-        "-on-september-", "-on-october-", "-on-november-", "-on-december-"
+    static constexpr std::string_view MONTHS[12] = {
+        "january-", "february-", "march-", "april-",
+        "may-", "june-", "july-", "august-",
+        "september-", "october-", "november-", "december-"
     };
-    for (const char* mon : MONTHS) {
-        size_t pos = s.find(mon);
-        if (pos != std::string::npos && pos > 0) {
-            size_t d = pos + std::strlen(mon);
-            size_t d0 = d;
-            while (d < s.size() && std::isdigit(static_cast<unsigned char>(s[d])) && (d - d0) < 2) ++d;
-            if (d > d0) {
-                size_t end_pos = d;
-                // Optional -YYYY
-                if (end_pos + 5 <= s.size() && s[end_pos] == '-' &&
-                    std::isdigit(static_cast<unsigned char>(s[end_pos + 1])) &&
-                    std::isdigit(static_cast<unsigned char>(s[end_pos + 2])) &&
-                    std::isdigit(static_cast<unsigned char>(s[end_pos + 3])) &&
-                    std::isdigit(static_cast<unsigned char>(s[end_pos + 4]))) {
-                    end_pos += 5;
-                }
-                if (end_pos == s.size() || s[end_pos] == '-') {
-                    return s.substr(0, end_pos);
+    size_t search = 1;
+    while (search < s.size()) {
+        size_t pos = s.find("-on-", search);
+        if (pos == std::string::npos) break;
+        size_t mstart = pos + 4;
+        for (std::string_view mon : MONTHS) {
+            if (s.size() >= mstart + mon.size() && std::memcmp(s.data() + mstart, mon.data(), mon.size()) == 0) {
+                size_t d = mstart + mon.size();
+                size_t d0 = d;
+                while (d < s.size() && s[d] >= '0' && s[d] <= '9' && (d - d0) < 2) ++d;
+                if (d > d0) {
+                    size_t end_pos = d;
+                    if (end_pos + 5 <= s.size() && s[end_pos] == '-' &&
+                        s[end_pos + 1] >= '0' && s[end_pos + 1] <= '9' &&
+                        s[end_pos + 2] >= '0' && s[end_pos + 2] <= '9' &&
+                        s[end_pos + 3] >= '0' && s[end_pos + 3] <= '9' &&
+                        s[end_pos + 4] >= '0' && s[end_pos + 4] <= '9') {
+                        end_pos += 5;
+                    }
+                    if (end_pos == s.size() || s[end_pos] == '-') {
+                        return s.substr(0, end_pos);
+                    }
                 }
             }
         }
+        search = pos + 4;
     }
     return s;
 }
@@ -180,10 +221,13 @@ static inline std::string ym_from_epoch(double ts) {
 
 static inline double calc_median(std::vector<double> v) {
     if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
     size_t n = v.size();
-    if (n % 2 == 1) return v[n / 2];
-    return 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    size_t mid = n / 2;
+    std::nth_element(v.begin(), v.begin() + mid, v.end());
+    double hi = v[mid];
+    if (n % 2 == 1) return hi;
+    double lo = *std::max_element(v.begin(), v.begin() + mid);
+    return 0.5 * (lo + hi);
 }
 
 struct SlimPos {
@@ -232,8 +276,10 @@ static inline PageMeta parse_positions_page(
     PageMeta meta;
     if (json_body.empty()) return meta;
     std::string_view sv(json_body);
-    // Parse pagination.has_more if present
-    size_t hm = sv.find("\"has_more\"");
+    // Parse pagination.has_more (lives near end of payload; check tail first)
+    size_t tail_off = sv.size() > 512 ? sv.size() - 512 : 0;
+    size_t hm = sv.find("\"has_more\"", tail_off);
+    if (hm == std::string_view::npos && tail_off > 0) hm = sv.find("\"has_more\"");
     if (hm != std::string_view::npos) {
         size_t c = sv.find(':', hm + 10);
         if (c != std::string_view::npos) {
@@ -241,6 +287,21 @@ static inline PageMeta parse_positions_page(
             meta.has_more = (c < sv.size() && sv[c] == 't');
         }
     }
+    out.reserve(out.size() + 128);
+    auto assign_upper = [](std::string& dst, std::string_view v) {
+        dst.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(v[i]);
+            dst[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : static_cast<char>(c);
+        }
+    };
+    auto assign_lower = [](std::string& dst, std::string_view v) {
+        dst.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(v[i]);
+            dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c);
+        }
+    };
     meta.next_cursor = jscan::parse_data_array(sv, [&](std::string_view b, size_t& p) {
         SlimPos sp;
         sp.status = status_hint;
@@ -254,48 +315,126 @@ static inline PageMeta parse_positions_page(
             jscan::skip_ws(b, p);
             if (p < b.size() && b[p] == ':') ++p;
             jscan::skip_ws(b, p);
-            if (k == "status") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty()) sp.status = to_upper_ascii(v); }
-            else if (k == "condition_id" || k == "conditionId") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty() && (k == "condition_id" || sp.condition_id.empty())) sp.condition_id = v; }
-            else if (k == "token_id" || k == "asset" || k == "asset_id") {
-                int pr = (k == "token_id") ? 3 : (k == "asset" ? 2 : 1);
-                auto v = trim_sv(jscan::read_str(b, p));
-                if (!v.empty() && pr >= tok_prio) { sp.token_id = v; tok_prio = pr; }
+            switch (k.size()) {
+                case 4:
+                    if (k == "size") {
+                        if (p < b.size() && b[p] != 'n' && 2 >= ts_prio) { sp.total_size = jscan::read_num(b, p, 0.0); ts_prio = 2; }
+                        else jscan::skip_val(b, p);
+                    } else if (k == "slug") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && 1 >= slug_prio) { sp.event_slug.assign(v.data(), v.size()); slug_prio = 1; }
+                    } else if (k == "side") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && sp.outcome_norm.empty()) assign_lower(sp.outcome_norm, v);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 5:
+                    if (k == "asset") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && 2 >= tok_prio) { sp.token_id.assign(v.data(), v.size()); tok_prio = 2; }
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 6:
+                    if (k == "status") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty()) assign_upper(sp.status, v);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 7:
+                    if (k == "outcome") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty()) assign_lower(sp.outcome_norm, v);
+                    } else if (k == "eventId") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && sp.event_id.empty()) sp.event_id.assign(v.data(), v.size());
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 8:
+                    if (k == "token_id") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && 3 >= tok_prio) { sp.token_id.assign(v.data(), v.size()); tok_prio = 3; }
+                    } else if (k == "asset_id") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && 1 >= tok_prio) { sp.token_id.assign(v.data(), v.size()); tok_prio = 1; }
+                    } else if (k == "event_id") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty()) sp.event_id.assign(v.data(), v.size());
+                    } else if (k == "avgPrice") {
+                        if (p < b.size() && b[p] != 'n' && 1 >= ap_prio) { sp.avg_price = jscan::read_num(b, p, 0.0); ap_prio = 1; }
+                        else jscan::skip_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 9:
+                    if (k == "avg_price") {
+                        if (p < b.size() && b[p] != 'n' && 2 >= ap_prio) { sp.avg_price = jscan::read_num(b, p, 0.0); ap_prio = 2; }
+                        else jscan::skip_val(b, p);
+                    } else if (k == "eventSlug") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && 2 >= slug_prio) { sp.event_slug.assign(v.data(), v.size()); slug_prio = 2; }
+                    } else if (k == "timestamp") {
+                        ts_ts = parse_epoch_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 10:
+                    if (k == "event_slug") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && 3 >= slug_prio) { sp.event_slug.assign(v.data(), v.size()); slug_prio = 3; }
+                    } else if (k == "total_size") {
+                        if (p < b.size() && b[p] != 'n' && 3 >= ts_prio) { sp.total_size = jscan::read_num(b, p, 0.0); ts_prio = 3; }
+                        else jscan::skip_val(b, p);
+                    } else if (k == "created_at") {
+                        ts_cr = parse_epoch_val(b, p);
+                    } else if (k == "updated_at") {
+                        ts_upd = parse_epoch_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 11:
+                    if (k == "conditionId") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty() && sp.condition_id.empty()) sp.condition_id.assign(v.data(), v.size());
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 12:
+                    if (k == "condition_id") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty()) sp.condition_id.assign(v.data(), v.size());
+                    } else if (k == "realized_pnl") {
+                        sp.realized_pnl = jscan::read_num(b, p, 0.0);
+                    } else if (k == "current_size") {
+                        if (p < b.size() && b[p] != 'n' && 1 >= ts_prio) { sp.total_size = jscan::read_num(b, p, 0.0); ts_prio = 1; }
+                        else jscan::skip_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 13:
+                    if (k == "current_value") {
+                        sp.current_value = jscan::read_num(b, p, 0.0);
+                    } else if (k == "last_event_at") {
+                        sp.last_event_at = parse_epoch_val(b, p);
+                    } else if (k == "initial_value") {
+                        if (p < b.size() && b[p] != 'n' && 1 >= ec_prio) { sp.entry_cost = jscan::read_num(b, p, 0.0); ec_prio = 1; }
+                        else jscan::skip_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 14:
+                    if (k == "unrealized_pnl") {
+                        if (p < b.size() && b[p] != 'n') { sp.unrealized_pnl = jscan::read_num(b, p, 0.0); sp.has_unrealized = true; }
+                        else jscan::skip_val(b, p);
+                    } else if (k == "first_entry_at") {
+                        sp.first_entry_at = parse_epoch_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 15:
+                    if (k == "entry_cost_usdc") {
+                        if (p < b.size() && b[p] != 'n' && 2 >= ec_prio) { sp.entry_cost = jscan::read_num(b, p, 0.0); ec_prio = 2; }
+                        else jscan::skip_val(b, p);
+                    } else if (k == "total_cost_usdc") {
+                        sp.total_cost = jscan::read_num(b, p, 0.0);
+                    } else jscan::skip_val(b, p);
+                    break;
+                default:
+                    jscan::skip_val(b, p);
+                    break;
             }
-            else if (k == "event_id" || k == "eventId") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty() && (k == "event_id" || sp.event_id.empty())) sp.event_id = v; }
-            else if (k == "event_slug" || k == "eventSlug" || k == "slug") {
-                int pr = (k == "event_slug") ? 3 : (k == "eventSlug" ? 2 : 1);
-                auto v = trim_sv(jscan::read_str(b, p));
-                if (!v.empty() && pr >= slug_prio) { sp.event_slug = v; slug_prio = pr; }
-            }
-            else if (k == "outcome" || k == "side") { auto v = to_lower_ascii(trim_sv(jscan::read_str(b, p))); if (!v.empty() && (k == "outcome" || sp.outcome_norm.empty())) sp.outcome_norm = v; }
-            else if (k == "avg_price" || k == "avgPrice") {
-                int pr = (k == "avg_price") ? 2 : 1;
-                if (p < b.size() && b[p] != 'n' && pr >= ap_prio) { sp.avg_price = jscan::read_num(b, p, 0.0); ap_prio = pr; }
-                else jscan::skip_val(b, p);
-            }
-            else if (k == "total_size" || k == "size" || k == "current_size") {
-                int pr = (k == "total_size") ? 3 : (k == "size" ? 2 : 1);
-                if (p < b.size() && b[p] != 'n' && pr >= ts_prio) { sp.total_size = jscan::read_num(b, p, 0.0); ts_prio = pr; }
-                else jscan::skip_val(b, p);
-            }
-            else if (k == "entry_cost_usdc" || k == "initial_value") {
-                int pr = (k == "entry_cost_usdc") ? 2 : 1;
-                if (p < b.size() && b[p] != 'n' && pr >= ec_prio) { sp.entry_cost = jscan::read_num(b, p, 0.0); ec_prio = pr; }
-                else jscan::skip_val(b, p);
-            }
-            else if (k == "total_cost_usdc") sp.total_cost = jscan::read_num(b, p, 0.0);
-            else if (k == "realized_pnl") sp.realized_pnl = jscan::read_num(b, p, 0.0);
-            else if (k == "unrealized_pnl") {
-                if (p < b.size() && b[p] != 'n') { sp.unrealized_pnl = jscan::read_num(b, p, 0.0); sp.has_unrealized = true; }
-                else jscan::skip_val(b, p);
-            }
-            else if (k == "current_value") sp.current_value = jscan::read_num(b, p, 0.0);
-            else if (k == "first_entry_at") sp.first_entry_at = parse_epoch_val(b, p);
-            else if (k == "created_at") ts_cr = parse_epoch_val(b, p);
-            else if (k == "last_event_at") sp.last_event_at = parse_epoch_val(b, p);
-            else if (k == "updated_at") ts_upd = parse_epoch_val(b, p);
-            else if (k == "timestamp") ts_ts = parse_epoch_val(b, p);
-            else jscan::skip_val(b, p);
         }
         if (sp.first_entry_at < 0.0 && ts_cr > 0.0) sp.first_entry_at = ts_cr;
         if (sp.last_event_at < 0.0) sp.last_event_at = (ts_upd > 0.0 ? ts_upd : ts_ts);
@@ -319,7 +458,9 @@ static inline PageMeta parse_activity_page(
     PageMeta meta;
     if (json_body.empty()) return meta;
     std::string_view sv(json_body);
-    size_t hm = sv.find("\"has_more\"");
+    size_t tail_off = sv.size() > 512 ? sv.size() - 512 : 0;
+    size_t hm = sv.find("\"has_more\"", tail_off);
+    if (hm == std::string_view::npos && tail_off > 0) hm = sv.find("\"has_more\"");
     if (hm != std::string_view::npos) {
         size_t c = sv.find(':', hm + 10);
         if (c != std::string_view::npos) {
@@ -327,6 +468,14 @@ static inline PageMeta parse_activity_page(
             meta.has_more = (c < sv.size() && sv[c] == 't');
         }
     }
+    out.reserve(out.size() + 256);
+    auto assign_upper = [](std::string& dst, std::string_view v) {
+        dst.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(v[i]);
+            dst[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : static_cast<char>(c);
+        }
+    };
     meta.next_cursor = jscan::parse_data_array(sv, [&](std::string_view b, size_t& p) {
         SlimAct sa;
         sa.type = "TRADE";
@@ -340,16 +489,71 @@ static inline PageMeta parse_activity_page(
             jscan::skip_ws(b, p);
             if (p < b.size() && b[p] == ':') ++p;
             jscan::skip_ws(b, p);
-            if (k == "type" || k == "activity_type") { auto v = trim_sv(jscan::read_str(b, p)); if (!v.empty()) sa.type = to_upper_ascii(v); }
-            else if (k == "side") sa.side = to_upper_ascii(trim_sv(jscan::read_str(b, p)));
-            else if (k == "token_id" || k == "asset" || k == "asset_id") { if (sa.token_id.empty()) sa.token_id = trim_sv(jscan::read_str(b, p)); else jscan::skip_val(b, p); }
-            else if (k == "condition_id" || k == "conditionId") { if (sa.condition_id.empty()) sa.condition_id = trim_sv(jscan::read_str(b, p)); else jscan::skip_val(b, p); }
-            else if ((k == "usdc_size" || k == "amount_usdc" || k == "amount") && !has_u) { sa.usdc_size = jscan::read_num(b, p, 0.0); has_u = true; }
-            else if (k == "price") sa.price = jscan::read_num(b, p, 0.0);
-            else if (k == "size") sa.size = jscan::read_num(b, p, 0.0);
-            else if (k == "timestamp") sa.timestamp = parse_epoch_val(b, p);
-            else if (k == "created_at") ts_cr = parse_epoch_val(b, p);
-            else jscan::skip_val(b, p);
+            switch (k.size()) {
+                case 4:
+                    if (k == "type") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty()) assign_upper(sa.type, v);
+                    } else if (k == "side") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        assign_upper(sa.side, v);
+                    } else if (k == "size") {
+                        sa.size = jscan::read_num(b, p, 0.0);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 5:
+                    if (k == "price") {
+                        sa.price = jscan::read_num(b, p, 0.0);
+                    } else if (k == "asset") {
+                        if (sa.token_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.token_id.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 6:
+                    if (k == "amount" && !has_u) { sa.usdc_size = jscan::read_num(b, p, 0.0); has_u = true; }
+                    else jscan::skip_val(b, p);
+                    break;
+                case 8:
+                    if (k == "token_id" || k == "asset_id") {
+                        if (sa.token_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.token_id.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 9:
+                    if (k == "timestamp") {
+                        sa.timestamp = parse_epoch_val(b, p);
+                    } else if (k == "usdc_size" && !has_u) {
+                        sa.usdc_size = jscan::read_num(b, p, 0.0); has_u = true;
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 10:
+                    if (k == "created_at") ts_cr = parse_epoch_val(b, p);
+                    else jscan::skip_val(b, p);
+                    break;
+                case 11:
+                    if (k == "conditionId") {
+                        if (sa.condition_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.condition_id.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                    } else if (k == "amount_usdc" && !has_u) {
+                        sa.usdc_size = jscan::read_num(b, p, 0.0); has_u = true;
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 12:
+                    if (k == "condition_id") {
+                        if (sa.condition_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.condition_id.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                    } else jscan::skip_val(b, p);
+                    break;
+                case 13:
+                    if (k == "activity_type") {
+                        auto v = trim_view(jscan::read_str(b, p));
+                        if (!v.empty()) assign_upper(sa.type, v);
+                    } else jscan::skip_val(b, p);
+                    break;
+                default:
+                    jscan::skip_val(b, p);
+                    break;
+            }
         }
         if (sa.timestamp < 0.0 && ts_cr > 0.0) sa.timestamp = ts_cr;
         ++meta.raw_count;
@@ -1078,8 +1282,12 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         if (count_unique_markets_30d(uniq, now_ts) > MAX_MARKETS_30D) continue;
         if (!any_more && static_cast<int>(uniq.size()) < MIN_MARKETS) continue;
         if (!any_more && net_pnl <= 0.0) continue;
+        size_t tot_st = 0;
+        for (int s = 0; s < 4; ++s) tot_st += st.st_rows[s].size();
+        st.settled_all.reserve(tot_st);
         for (int s = 0; s < 4; ++s) {
-            st.settled_all.insert(st.settled_all.end(), st.st_rows[s].begin(), st.st_rows[s].end());
+            for (auto& r : st.st_rows[s]) st.settled_all.push_back(std::move(r));
+            st.st_rows[s].clear();
         }
         t3_list.push_back(std::move(st));
     }
@@ -1233,8 +1441,9 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
             if (dump_all_t3) all_t3.push_back({w.lb, EvalResult{}, true, w.rej_code});
             continue;
         }
-        std::vector<SlimPos> full_pos = w.settled_all;
-        full_pos.insert(full_pos.end(), w.open_all.begin(), w.open_all.end());
+        std::vector<SlimPos> full_pos = std::move(w.settled_all);
+        full_pos.reserve(full_pos.size() + w.open_all.size());
+        for (auto& op : w.open_all) full_pos.push_back(std::move(op));
         if (count_unique_markets_30d(full_pos, now_ts) > MAX_MARKETS_30D) {
             if (dump_all_t3) all_t3.push_back({w.lb, EvalResult{}, true, "BOT_30D"});
             continue;
