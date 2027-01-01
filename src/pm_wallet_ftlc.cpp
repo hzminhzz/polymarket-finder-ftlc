@@ -1,0 +1,1511 @@
+#include <dlfcn.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+// ============================================================================
+// 1. FTLC 0.6.1 6-PLUGIN COMPILE-TIME CORE (toml, sql, pmgate, layout, soa, re)
+// ============================================================================
+
+struct EngineToml {
+    std::string_view version;
+    int max_concurrent_streams;
+    int max_host_connections;
+    int cache_ttl_sec;
+    int connect_timeout_ms;
+    int request_timeout_ms;
+};
+constexpr EngineToml ENGINE_CFG = __load("../config/engine.toml");
+static_assert(ENGINE_CFG.max_concurrent_streams >= 32);
+
+__import("../config/cache_schema.sql");
+__import("../config/gates.pmgate");
+
+struct [[soa::layout]] PosSoA {
+    double cost;
+    double pnl;
+    double avg_price;
+    uint64_t event_hash;
+    int64_t ts;
+    uint32_t flags; // bit0=win, bit1=core_20_80, bit2=in_30d, bit3=redeem, bit4=early_sell
+};
+
+struct [[layout::tight]] HotSoAAccum {
+    double total_cost;
+    double total_pnl;
+    double core_cost;
+    double pnl_30d;
+    double cost_30d;
+    double expected_wins;
+    double var_wins;
+    double actual_wins;
+    int32_t count_30d;
+    int32_t count_total;
+    int32_t no_sell_cnt;
+    int32_t redeem_cnt;
+};
+
+__attribute__((noinline))
+static HotSoAAccum reduce_pos_soa_hot(
+    const double* __restrict cost,
+    const double* __restrict pnl,
+    const double* __restrict price,
+    const uint32_t* __restrict flags,
+    size_t n
+) noexcept {
+    HotSoAAccum acc{};
+    double tc = 0.0, tp = 0.0, cc = 0.0, p30 = 0.0, c30 = 0.0;
+    double ew = 0.0, vw = 0.0, aw = 0.0;
+    int32_t n30 = 0, ns = 0, rd = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const double c = cost[i];
+        const double p = pnl[i];
+        const double pr = price[i];
+        const uint32_t fl = flags[i];
+
+        tc += c;
+        tp += p;
+        if (fl & 2u) cc += c;
+        if (fl & 4u) { p30 += p; c30 += c; ++n30; }
+        if (!(fl & 16u)) ++ns;
+        if (fl & 8u) ++rd;
+
+        const double cp = (pr > 0.01 && pr < 0.99) ? pr : 0.5;
+        ew += cp;
+        vw += cp * (1.0 - cp);
+        if (fl & 1u) aw += 1.0;
+    }
+
+    acc.total_cost = tc;
+    acc.total_pnl = tp;
+    acc.core_cost = cc;
+    acc.pnl_30d = p30;
+    acc.cost_30d = c30;
+    acc.expected_wins = ew;
+    acc.var_wins = vw;
+    acc.actual_wins = aw;
+    acc.count_30d = n30;
+    acc.count_total = static_cast<int32_t>(n);
+    acc.no_sell_cnt = ns;
+    acc.redeem_cnt = rd;
+    return acc;
+}
+
+static inline double acklam_norm_inv_cdf(double p) noexcept {
+    if (p <= 0.0) return -8.0;
+    if (p >= 1.0) return 8.0;
+    static constexpr double a1 = -3.969683028665376e+01, a2 =  2.209460984245205e+02,
+                            a3 = -2.759285104469687e+02, a4 =  1.383577518672690e+02,
+                            a5 = -3.066479806614716e+01, a6 =  2.506628277459239e+00;
+    static constexpr double b1 = -5.447609879822406e+01, b2 =  1.615858368580409e+02,
+                            b3 = -1.556989798598866e+02, b4 =  6.680131188771972e+01,
+                            b5 = -1.328068155288572e+01;
+    static constexpr double c1 = -7.784894002430293e-03, c2 = -3.223964580411365e-01,
+                            c3 = -2.400758277161838e+00, c4 = -2.549732539343734e+00,
+                            c5 =  4.374664141464968e+00, c6 =  2.938163982698783e+00;
+    static constexpr double d1 =  7.784695709041462e-03, d2 =  3.224671290700398e-01,
+                            d3 =  2.445134137142996e+00, d4 =  3.754408661907416e+00;
+    static constexpr double p_low = 0.02425, p_high = 1.0 - p_low;
+    double q = 0.0, r = 0.0;
+    if (p < p_low) {
+        q = std::sqrt(-2.0 * std::log(p));
+        return (((((c1*q + c2)*q + c3)*q + c4)*q + c5)*q + c6) / ((((d1*q + d2)*q + d3)*q + d4)*q + 1.0);
+    }
+    if (p <= p_high) {
+        q = p - 0.5;
+        r = q * q;
+        return (((((a1*r + a2)*r + a3)*r + a4)*r + a5)*r + a6)*q / (((((b1*r + b2)*r + b3)*r + b4)*r + b5)*r + 1.0);
+    }
+    q = std::sqrt(-2.0 * std::log(1.0 - p));
+    return -(((((c1*q + c2)*q + c3)*q + c4)*q + c5)*q + c6) / ((((d1*q + d2)*q + d3)*q + d4)*q + 1.0);
+}
+
+static inline double calc_emax_z(int n_trials) noexcept {
+    if (n_trials <= 1) return 0.0;
+    static constexpr double EM = 0.5772156649015329;
+    static constexpr double E1 = 2.7182818284590452;
+    const double n = static_cast<double>(n_trials);
+    return (1.0 - EM) * acklam_norm_inv_cdf(1.0 - 1.0 / n) + EM * acklam_norm_inv_cdf(1.0 - 1.0 / (n * E1));
+}
+
+static inline double calc_fwer_z(int n_trials, double alpha = 0.05) noexcept {
+    if (n_trials <= 1) return 1.959963984540054;
+    return acklam_norm_inv_cdf(1.0 - alpha / (2.0 * static_cast<double>(n_trials)));
+}
+
+static inline uint64_t fnv1a_sv(std::string_view sv) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + 32);
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int classify_title_dfa(std::string_view title) {
+    if (title.empty()) return 9;
+    char buf[512];
+    const size_t n = title.size() < 508 ? title.size() : 508;
+    buf[0] = ' ';
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = static_cast<unsigned char>(title[i]);
+        buf[i + 1] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c);
+    }
+    buf[n + 1] = ' ';
+    std::string_view sv(buf, n + 2);
+
+    if (re`(highest|lowest) temp|temperature|rainfall|precipitation|snowfall|hurricane|tornado|weather|celsius|fahrenheit|°[cf]`.search(sv))
+        return 0; // WEATHER
+    if (re`[^a-z](btc|bitcoin|eth|ethereum|sol|solana|xrp|doge|crypto|coinbase|binance|memecoin|fdv|airdrop|token)[^a-z]`.search(sv))
+        return 3; // CRYPTO
+    if (re`[^a-z](nba|nfl|nhl|mlb|ufc|epl|premier league|champions league|la liga|serie a|ncaa|f1|grand prix|super bowl|world cup|vs\.?)[^a-z]`.search(sv))
+        return 2; // SPORTS
+    if (re`[^a-z](fomc|fed|federal reserve|cpi|inflation|gdp|recession|unemployment|payroll|rate cut|rate hike|interest rate|bps)[^a-z]`.search(sv))
+        return 4; // ECONOMICS
+    if (re`[^a-z](s&p|nasdaq|dow jones|nvda|nvidia|tsla|tesla|aapl|apple|msft|amzn|googl|meta|earnings|ipo|stock|treasury|yield|oil|gold)[^a-z]`.search(sv))
+        return 5; // FINANCE
+    if (re`[^a-z](openai|chatgpt|claude|anthropic|gemini|gpt-|llm|spacex|starship|ai model|apple vision|tiktok|x\.com|elon musk)[^a-z]`.search(sv))
+        return 6; // TECH
+    if (re`[^a-z](trump|biden|harris|election|president|senate|congress|house of rep|governor|prime minister|tariff|nato|ceasefire|ukraine|israel|iran|china)[^a-z]`.search(sv))
+        return 1; // POLITICS
+    if (re`[^a-z](say|mention|tweet|speech|press conference|interview)[^a-z]`.search(sv))
+        return 8; // MENTIONS
+    if (re`[^a-z](oscar|grammy|emmy|box office|netflix|spotify|movie|album|billboard|gta|taylor swift|mrbeast)[^a-z]`.search(sv))
+        return 7; // CULTURE
+    return 9;
+}
+
+static uint64_t event_cluster_hash_dfa(std::string_view event_slug, std::string_view title, int market_id) {
+    if (!event_slug.empty()) return fnv1a_sv(event_slug);
+    if (title.empty()) return 0;
+    char buf[512];
+    const size_t n = title.size() < 510 ? title.size() : 510;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = static_cast<unsigned char>(title[i]);
+        buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c);
+    }
+    std::string_view sv(buf, n);
+    if (market_id == 0) {
+        if (auto m = re`in ([a-z .'-]+) on ([a-z]+ \d{1,2})`.search_groups(sv)) {
+            char kbuf[256]; size_t k = 0;
+            for (char c : m[1]) if (k < 200) kbuf[k++] = c;
+            kbuf[k++] = '|';
+            for (char c : m[2]) if (k < 254) kbuf[k++] = c;
+            return fnv1a_sv(std::string_view(kbuf, k));
+        }
+    } else if (market_id == 3) {
+        if (auto m = re`(bitcoin|btc|ethereum|eth|solana|sol|xrp|doge).*(on |by )([a-z]+ \d{1,2})`.search_groups(sv)) {
+            char kbuf[256]; size_t k = 0;
+            for (char c : m[1]) if (k < 200) kbuf[k++] = c;
+            kbuf[k++] = '|';
+            for (char c : m[3]) if (k < 254) kbuf[k++] = c;
+            return fnv1a_sv(std::string_view(kbuf, k));
+        }
+    }
+    return fnv1a_sv(sv);
+}
+
+// ============================================================================
+// 2. DLOPEN WRAPPERS FOR libcurl (HTTP/2 curl_multi), libsqlite3, libz
+// ============================================================================
+
+struct CurlMsg {
+    int msg; // CURLMSG_DONE = 1
+    void* easy_handle;
+    union { void* whatever; int result; } data;
+};
+
+struct DynLibs {
+    void* lcurl = nullptr;
+    void* lsql = nullptr;
+    void* lz = nullptr;
+
+    // libcurl
+    int (*curl_global_init)(long) = nullptr;
+    void* (*curl_multi_init)() = nullptr;
+    int (*curl_multi_cleanup)(void*) = nullptr;
+    int (*curl_multi_setopt)(void*, int, ...) = nullptr;
+    int (*curl_multi_add_handle)(void*, void*) = nullptr;
+    int (*curl_multi_remove_handle)(void*, void*) = nullptr;
+    int (*curl_multi_perform)(void*, int*) = nullptr;
+    int (*curl_multi_poll)(void*, void*, unsigned int, int, int*) = nullptr;
+    CurlMsg* (*curl_multi_info_read)(void*, int*) = nullptr;
+    void* (*curl_easy_init)() = nullptr;
+    void (*curl_easy_cleanup)(void*) = nullptr;
+    int (*curl_easy_setopt)(void*, int, ...) = nullptr;
+    int (*curl_easy_getinfo)(void*, int, ...) = nullptr;
+    char* (*curl_easy_escape)(void*, const char*, int) = nullptr;
+    void (*curl_free)(void*) = nullptr;
+
+    // libsqlite3
+    int (*sqlite3_open)(const char*, void**) = nullptr;
+    int (*sqlite3_close)(void*) = nullptr;
+    int (*sqlite3_exec)(void*, const char*, void*, void*, char**) = nullptr;
+    int (*sqlite3_prepare_v2)(void*, const char*, int, void**, const char**) = nullptr;
+    int (*sqlite3_bind_text)(void*, int, const char*, int, void(*)(void*)) = nullptr;
+    int (*sqlite3_bind_int64)(void*, int, int64_t) = nullptr;
+    int (*sqlite3_bind_blob)(void*, int, const void*, int, void(*)(void*)) = nullptr;
+    int (*sqlite3_step)(void*) = nullptr;
+    int (*sqlite3_finalize)(void*) = nullptr;
+    int64_t (*sqlite3_column_int64)(void*, int) = nullptr;
+    const void* (*sqlite3_column_blob)(void*, int) = nullptr;
+    int (*sqlite3_column_bytes)(void*, int) = nullptr;
+
+    // libz
+    unsigned long (*compressBound)(unsigned long) = nullptr;
+    int (*compress2)(unsigned char*, unsigned long*, const unsigned char*, unsigned long, int) = nullptr;
+    int (*uncompress)(unsigned char*, unsigned long*, const unsigned char*, unsigned long) = nullptr;
+
+    bool init() {
+        lcurl = dlopen("libcurl.so.4", RTLD_NOW);
+        if (!lcurl) lcurl = dlopen("libcurl-x64.dll", RTLD_NOW);
+        if (!lcurl) lcurl = dlopen("libcurl.dll", RTLD_NOW);
+        lsql = dlopen("libsqlite3.so.0", RTLD_NOW);
+        if (!lsql) lsql = dlopen("sqlite3.dll", RTLD_NOW);
+        lz = dlopen("libz.so.1", RTLD_NOW);
+        if (!lz) lz = dlopen("zlib1.dll", RTLD_NOW);
+        if (!lcurl || !lsql || !lz) return false;
+#define LOAD(lib, sym) sym = reinterpret_cast<decltype(sym)>(dlsym(lib, #sym)); if (!sym) return false
+        LOAD(lcurl, curl_global_init);
+        LOAD(lcurl, curl_multi_init);
+        LOAD(lcurl, curl_multi_cleanup);
+        LOAD(lcurl, curl_multi_setopt);
+        LOAD(lcurl, curl_multi_add_handle);
+        LOAD(lcurl, curl_multi_remove_handle);
+        LOAD(lcurl, curl_multi_perform);
+        LOAD(lcurl, curl_multi_poll);
+        LOAD(lcurl, curl_multi_info_read);
+        LOAD(lcurl, curl_easy_init);
+        LOAD(lcurl, curl_easy_cleanup);
+        LOAD(lcurl, curl_easy_setopt);
+        LOAD(lcurl, curl_easy_getinfo);
+        LOAD(lcurl, curl_easy_escape);
+        LOAD(lcurl, curl_free);
+
+        LOAD(lsql, sqlite3_open);
+        LOAD(lsql, sqlite3_close);
+        LOAD(lsql, sqlite3_exec);
+        LOAD(lsql, sqlite3_prepare_v2);
+        LOAD(lsql, sqlite3_bind_text);
+        LOAD(lsql, sqlite3_bind_int64);
+        LOAD(lsql, sqlite3_bind_blob);
+        LOAD(lsql, sqlite3_step);
+        LOAD(lsql, sqlite3_finalize);
+        LOAD(lsql, sqlite3_column_int64);
+        LOAD(lsql, sqlite3_column_blob);
+        LOAD(lsql, sqlite3_column_bytes);
+
+        LOAD(lz, compressBound);
+        LOAD(lz, compress2);
+        LOAD(lz, uncompress);
+#undef LOAD
+        curl_global_init(3L); // CURL_GLOBAL_ALL
+        return true;
+    }
+};
+
+// ============================================================================
+// 3. TWO-LAYER HOT CACHE (In-Memory RAM + SQLite3 WAL/zlib via FTLC `sql` DDL)
+// ============================================================================
+
+struct TwoLayerCache {
+    DynLibs* lib = nullptr;
+    void* db = nullptr;
+    int64_t ttl_sec = ENGINE_CFG.cache_ttl_sec;
+    static constexpr size_t MAX_RAM_ENTRIES = 2500;
+    struct RamEntry { int64_t ts; std::string zblob; }; // zlib-compressed! (~8-10x smaller RAM)
+    std::unordered_map<std::string, RamEntry> ram;
+
+    bool open(DynLibs* l, const std::string& path) {
+        lib = l;
+        if (lib->sqlite3_open(path.c_str(), &db) != 0) return false;
+        lib->sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;", nullptr, nullptr, nullptr);
+        lib->sqlite3_exec(db, wallet_cache_v11::sql_create, nullptr, nullptr, nullptr);
+        lib->sqlite3_exec(db, scan_runs_v11::sql_create, nullptr, nullptr, nullptr);
+        return true;
+    }
+    ~TwoLayerCache() { if (db && lib) lib->sqlite3_close(db); }
+
+    bool decompress_blob(const void* blob, size_t blen, std::string& out) const {
+        if (!blob || blen <= 4) return false;
+        uint32_t raw_len = 0;
+        std::memcpy(&raw_len, blob, 4);
+        if (raw_len >= 32u * 1024u * 1024u) return false;
+        out.resize(raw_len);
+        unsigned long dest_len = raw_len;
+        if (lib->uncompress(reinterpret_cast<unsigned char*>(out.data()), &dest_len,
+                            static_cast<const unsigned char*>(blob) + 4, static_cast<unsigned long>(blen - 4)) == 0) {
+            out.resize(dest_len);
+            return true;
+        }
+        return false;
+    }
+
+    void ram_put(const std::string& key, int64_t ts, std::string zblob) {
+        if (ram.size() >= MAX_RAM_ENTRIES) {
+            // Simple bounded eviction to keep RAM flat on long-running daemons
+            auto it = ram.begin();
+            for (int k = 0; k < 256 && it != ram.end(); ++k) it = ram.erase(it);
+        }
+        ram[key] = {ts, std::move(zblob)};
+    }
+
+    bool get(const std::string& key, int64_t now_ts, std::string& out) {
+        auto it = ram.find(key);
+        if (it != ram.end()) {
+            if (now_ts - it->second.ts <= ttl_sec) {
+                if (decompress_blob(it->second.zblob.data(), it->second.zblob.size(), out)) return true;
+            }
+            ram.erase(it);
+        }
+        if (!db) return false;
+        void* stmt = nullptr;
+        if (lib->sqlite3_prepare_v2(db, "SELECT ts, data FROM wallet_cache_v11 WHERE k = ?", -1, &stmt, nullptr) != 0) return false;
+        lib->sqlite3_bind_text(stmt, 1, key.c_str(), static_cast<int>(key.size()), nullptr);
+        bool ok = false;
+        if (lib->sqlite3_step(stmt) == 100) {
+            int64_t ts = lib->sqlite3_column_int64(stmt, 0);
+            if (now_ts - ts <= ttl_sec) {
+                const void* blob = lib->sqlite3_column_blob(stmt, 1);
+                int blen = lib->sqlite3_column_bytes(stmt, 1);
+                if (blob && blen > 4 && decompress_blob(blob, static_cast<size_t>(blen), out)) {
+                    ram_put(key, ts, std::string(static_cast<const char*>(blob), static_cast<size_t>(blen)));
+                    ok = true;
+                }
+            }
+        }
+        lib->sqlite3_finalize(stmt);
+        return ok;
+    }
+
+    void put_batch(const std::vector<std::pair<std::string, std::string>>& items, int64_t now_ts) {
+        if (items.empty()) return;
+        if (db) lib->sqlite3_exec(db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+        std::vector<unsigned char> buf;
+        for (const auto& [k, v] : items) {
+            unsigned long bound = lib->compressBound(static_cast<unsigned long>(v.size()));
+            buf.resize(4 + bound);
+            uint32_t raw_len = static_cast<uint32_t>(v.size());
+            std::memcpy(buf.data(), &raw_len, 4);
+            unsigned long comp_len = bound;
+            if (lib->compress2(buf.data() + 4, &comp_len,
+                               reinterpret_cast<const unsigned char*>(v.data()), static_cast<unsigned long>(v.size()), 1) == 0) {
+                size_t total = 4 + comp_len;
+                ram_put(k, now_ts, std::string(reinterpret_cast<const char*>(buf.data()), total));
+                if (db) {
+                    void* stmt = nullptr;
+                    if (lib->sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO wallet_cache_v11(k, ts, data) VALUES(?, ?, ?)", -1, &stmt, nullptr) == 0) {
+                        lib->sqlite3_bind_text(stmt, 1, k.c_str(), static_cast<int>(k.size()), nullptr);
+                        lib->sqlite3_bind_int64(stmt, 2, now_ts);
+                        lib->sqlite3_bind_blob(stmt, 3, buf.data(), static_cast<int>(total), nullptr);
+                        lib->sqlite3_step(stmt);
+                        lib->sqlite3_finalize(stmt);
+                    }
+                }
+            }
+        }
+        if (db) lib->sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+    }
+
+    int64_t count() {
+        if (!db) return static_cast<int64_t>(ram.size());
+        void* stmt = nullptr;
+        int64_t c = 0;
+        if (lib->sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM wallet_cache_v11", -1, &stmt, nullptr) == 0) {
+            if (lib->sqlite3_step(stmt) == 100) c = lib->sqlite3_column_int64(stmt, 0);
+            lib->sqlite3_finalize(stmt);
+        }
+        return c;
+    }
+
+    void clear() {
+        ram.clear();
+        if (db) lib->sqlite3_exec(db, "DELETE FROM wallet_cache_v11;", nullptr, nullptr, nullptr);
+    }
+};
+
+// ============================================================================
+// 4. HTTP/2 MULTIPLEXING REACTOR (curl_multi + CURLPIPE_MULTIPLEX)
+// ============================================================================
+
+static size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* ud) {
+    auto* s = static_cast<std::string*>(ud);
+    s->append(ptr, size * nmemb);
+    return size * nmemb;
+}
+
+struct Http2Reactor {
+    DynLibs* lib = nullptr;
+    void* multi = nullptr;
+    void* esc_handle = nullptr;
+    int rate_429 = 0;
+    int http_calls = 0;
+    int cache_hits = 0;
+
+    bool init(DynLibs* l, int max_streams, int max_host_conns) {
+        lib = l;
+        multi = lib->curl_multi_init();
+        esc_handle = lib->curl_easy_init();
+        if (!multi || !esc_handle) return false;
+        // CURLMOPT_PIPELINING=3 (CURLPIPE_MULTIPLEX=2), MAX_HOST_CONNECTIONS=7, MAX_CONCURRENT_STREAMS=16
+        lib->curl_multi_setopt(multi, 3, 2L);
+        lib->curl_multi_setopt(multi, 7, static_cast<long>(max_host_conns));
+        lib->curl_multi_setopt(multi, 16, static_cast<long>(max_streams));
+        return true;
+    }
+    ~Http2Reactor() {
+        if (esc_handle && lib) lib->curl_easy_cleanup(esc_handle);
+        if (multi && lib) lib->curl_multi_cleanup(multi);
+    }
+
+    std::string url_encode(const std::string& s) {
+        char* esc = lib->curl_easy_escape(esc_handle, s.c_str(), static_cast<int>(s.size()));
+        if (!esc) return s;
+        std::string out(esc);
+        lib->curl_free(esc);
+        return out;
+    }
+
+    struct ReqState {
+        size_t idx = 0;
+        void* easy = nullptr;
+        std::string url;
+        std::string body;
+        long http_code = 0;
+        int retries = 0;
+        bool ok = false;
+    };
+
+    // Execute up to `max_inflight` HTTP/2 multiplexed streams over warm persistent TLS connections
+    void batch_get(
+        const std::vector<std::string>& urls,
+        const std::vector<std::string>& cache_keys,
+        TwoLayerCache* cache,
+        int64_t now_ts,
+        int max_inflight,
+        std::vector<std::string>& out_bodies
+    ) {
+        const size_t N = urls.size();
+        out_bodies.assign(N, {});
+        if (N == 0) return;
+
+        std::vector<size_t> miss_idx;
+        miss_idx.reserve(N);
+        for (size_t i = 0; i < N; ++i) {
+            if (cache && !cache_keys.empty() && !cache_keys[i].empty() && cache->get(cache_keys[i], now_ts, out_bodies[i])) {
+                ++cache_hits;
+            } else {
+                miss_idx.push_back(i);
+            }
+        }
+        if (miss_idx.empty()) return;
+
+        const size_t M = miss_idx.size();
+        const int conc = std::max(4, std::min(max_inflight, static_cast<int>(M)));
+        std::vector<ReqState> states(M);
+        std::vector<void*> handle_pool;
+        handle_pool.reserve(conc);
+        for (int i = 0; i < conc; ++i) handle_pool.push_back(lib->curl_easy_init());
+
+        auto configure_easy = [&](void* h, ReqState* st) {
+            st->body.clear();
+            st->http_code = 0;
+            // CURLOPT_URL=10002, WRITEFUNCTION=20011, WRITEDATA=10001, PRIVATE=10103
+            // HTTP_VERSION=84 (2TLS=4), ACCEPT_ENCODING=10102 (""), USERAGENT=10018
+            // CONNECTTIMEOUT_MS=156, TIMEOUT_MS=155, NOSIGNAL=99, PIPEWAIT=237, TCP_KEEPALIVE=213
+            lib->curl_easy_setopt(h, 10002, st->url.c_str());
+            lib->curl_easy_setopt(h, 20011, (void*)__builtin_ftl_callback(curl_write_cb));
+            lib->curl_easy_setopt(h, 10001, &st->body);
+            lib->curl_easy_setopt(h, 10103, st);
+            lib->curl_easy_setopt(h, 84, 4L);
+            lib->curl_easy_setopt(h, 10102, "");
+            lib->curl_easy_setopt(h, 10018, "Polymarket-FTLC-Turbo/11.0");
+            lib->curl_easy_setopt(h, 156, static_cast<long>(ENGINE_CFG.connect_timeout_ms));
+            lib->curl_easy_setopt(h, 155, static_cast<long>(ENGINE_CFG.request_timeout_ms));
+            lib->curl_easy_setopt(h, 99, 1L);
+            lib->curl_easy_setopt(h, 237, 1L);
+            lib->curl_easy_setopt(h, 213, 1L);
+        };
+
+        std::vector<size_t> queue;
+        queue.reserve(M);
+        for (size_t k = 0; k < M; ++k) {
+            states[k].idx = miss_idx[k];
+            states[k].url = urls[miss_idx[k]];
+            queue.push_back(k);
+        }
+        size_t q_head = 0;
+        int active = 0;
+        int cur_limit = std::min(conc, 48);
+        int ok_streak = 0;
+        auto pause_until = std::chrono::steady_clock::now();
+
+        auto pump = [&]() {
+            auto now = std::chrono::steady_clock::now();
+            if (now < pause_until) return;
+            while (q_head < queue.size() && !handle_pool.empty() && active < cur_limit) {
+                size_t k = queue[q_head++];
+                void* h = handle_pool.back();
+                handle_pool.pop_back();
+                states[k].easy = h;
+                configure_easy(h, &states[k]);
+                lib->curl_multi_add_handle(multi, h);
+                ++http_calls;
+                ++active;
+            }
+        };
+
+        pump();
+        while (active > 0 || q_head < queue.size()) {
+            if (active == 0 && q_head < queue.size()) {
+                auto now = std::chrono::steady_clock::now();
+                if (now < pause_until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                pump();
+                if (active == 0) break;
+            }
+            int running = 0;
+            lib->curl_multi_perform(multi, &running);
+
+            int msgs_left = 0;
+            while (CurlMsg* msg = lib->curl_multi_info_read(multi, &msgs_left)) {
+                if (msg->msg == 1) { // CURLMSG_DONE
+                    void* h = msg->easy_handle;
+                    ReqState* st = nullptr;
+                    lib->curl_easy_getinfo(h, 1048597, &st);
+                    long code = 0;
+                    lib->curl_easy_getinfo(h, 2097154, &code);
+                    lib->curl_multi_remove_handle(multi, h);
+                    handle_pool.push_back(h);
+                    --active;
+
+                    if (st) {
+                        st->easy = nullptr;
+                        st->http_code = code;
+                        if (msg->data.result == 0 && code == 200) {
+                            st->ok = true;
+                            if (++ok_streak >= 24 && cur_limit < conc) {
+                                cur_limit = std::min(conc, cur_limit + 4);
+                                ok_streak = 0;
+                            }
+                        } else if ((code == 429 || code >= 500 || msg->data.result != 0) && st->retries < 4) {
+                            if (code == 429) {
+                                ++rate_429;
+                                ok_streak = 0;
+                                cur_limit = std::max(10, (cur_limit * 2) / 3);
+                                pause_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(180 + st->retries * 180);
+                            }
+                            ++st->retries;
+                            queue.push_back(static_cast<size_t>(st - states.data()));
+                        }
+                    }
+                }
+            }
+            pump();
+            if (active > 0) {
+                int numfds = 0;
+                lib->curl_multi_poll(multi, nullptr, 0, 40, &numfds);
+            }
+        }
+
+        for (void* h : handle_pool) lib->curl_easy_cleanup(h);
+
+        std::vector<std::pair<std::string, std::string>> to_cache;
+        to_cache.reserve(M);
+        for (size_t k = 0; k < M; ++k) {
+            if (states[k].ok && !states[k].body.empty()) {
+                size_t orig = states[k].idx;
+                out_bodies[orig] = std::move(states[k].body);
+                if (cache && !cache_keys.empty() && !cache_keys[orig].empty()) {
+                    to_cache.emplace_back(cache_keys[orig], out_bodies[orig]);
+                }
+            }
+        }
+        if (cache && !to_cache.empty()) cache->put_batch(to_cache, now_ts);
+    }
+};
+
+// ============================================================================
+// 5. ZERO-COPY FLAT JSON SCANNER (Zero DOM allocations!)
+// ============================================================================
+
+namespace jscan {
+
+static inline void skip_ws(std::string_view s, size_t& p) {
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
+}
+
+static inline std::string_view read_str(std::string_view s, size_t& p) {
+    if (p >= s.size() || s[p] != '"') return {};
+    ++p;
+    size_t st = p;
+    while (p < s.size()) {
+        if (s[p] == '\\') { p += 2; continue; }
+        if (s[p] == '"') { std::string_view v = s.substr(st, p - st); ++p; return v; }
+        ++p;
+    }
+    return {};
+}
+
+static inline void skip_val(std::string_view s, size_t& p) {
+    skip_ws(s, p);
+    if (p >= s.size()) return;
+    char c = s[p];
+    if (c == '"') { read_str(s, p); return; }
+    if (c == '{' || c == '[') {
+        int depth = 0;
+        bool in_str = false;
+        while (p < s.size()) {
+            char ch = s[p++];
+            if (in_str) {
+                if (ch == '\\' && p < s.size()) ++p;
+                else if (ch == '"') in_str = false;
+            } else {
+                if (ch == '"') in_str = true;
+                else if (ch == '{' || ch == '[') ++depth;
+                else if (ch == '}' || ch == ']') { if (--depth == 0) return; }
+            }
+        }
+        return;
+    }
+    while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ']' && s[p] != ' ' && s[p] != '\n' && s[p] != '\r') ++p;
+}
+
+static inline double read_num(std::string_view s, size_t& p, double def = 0.0) {
+    skip_ws(s, p);
+    if (p >= s.size()) return def;
+    if (s[p] == '"') {
+        auto sv = read_str(s, p);
+        if (sv.empty()) return def;
+        char buf[64];
+        size_t n = std::min<size_t>(sv.size(), 63);
+        std::memcpy(buf, sv.data(), n);
+        buf[n] = '\0';
+        return std::strtod(buf, nullptr);
+    }
+    if (s[p] == 'n' || s[p] == 't' || s[p] == 'f') { skip_val(s, p); return def; }
+    size_t st = p;
+    while (p < s.size() && (std::isdigit(static_cast<unsigned char>(s[p])) || s[p] == '-' || s[p] == '+' || s[p] == '.' || s[p] == 'e' || s[p] == 'E')) ++p;
+    if (p == st) return def;
+    char buf[64];
+    size_t n = std::min<size_t>(p - st, 63);
+    std::memcpy(buf, s.data() + st, n);
+    buf[n] = '\0';
+    return std::strtod(buf, nullptr);
+}
+
+static inline bool read_bool(std::string_view s, size_t& p) {
+    skip_ws(s, p);
+    if (p < s.size() && s[p] == 't') { skip_val(s, p); return true; }
+    skip_val(s, p);
+    return false;
+}
+
+// Find `"data":[` and invoke `on_obj(key, val_pos, s)` for each object in `"data"`, plus extract `next_cursor`
+template <typename ObjCb>
+static std::string parse_data_array(std::string_view body, ObjCb&& on_obj) {
+    std::string next_cursor;
+    size_t p = body.find("\"data\"");
+    if (p != std::string_view::npos) {
+        p = body.find('[', p);
+        if (p != std::string_view::npos) {
+            ++p;
+            while (p < body.size()) {
+                skip_ws(body, p);
+                if (p >= body.size() || body[p] == ']') { ++p; break; }
+                if (body[p] == ',') { ++p; continue; }
+                if (body[p] != '{') { skip_val(body, p); continue; }
+                ++p;
+                on_obj(body, p);
+            }
+        }
+    }
+    size_t nc = body.find("\"next_cursor\"");
+    if (nc != std::string_view::npos) {
+        size_t col = body.find(':', nc + 13);
+        if (col != std::string_view::npos) {
+            size_t q = col + 1;
+            skip_ws(body, q);
+            if (q < body.size() && body[q] == '"') {
+                next_cursor = std::string(read_str(body, q));
+            }
+        }
+    }
+    return next_cursor;
+}
+
+} // namespace jscan
+
+// ============================================================================
+// 6. MULTI-MARKET WALLET FINDER ENGINE
+// ============================================================================
+
+static std::string json_esc(std::string_view s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20) continue;
+        else o.push_back(static_cast<char>(c));
+    }
+    return o;
+}
+
+static std::string to_lower_ascii(std::string_view s) {
+    std::string o(s);
+    for (char& c : o) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    return o;
+}
+
+static bool is_evm_addr(std::string_view s) {
+    if (s.size() != 42 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return false;
+    for (size_t i = 2; i < 42; ++i) if (!std::isxdigit(static_cast<unsigned char>(s[i]))) return false;
+    return true;
+}
+
+struct LbWallet {
+    std::string addr;
+    std::string name;
+    double pnl = 0.0;
+    double vol = 0.0;
+    double pv = 0.0;
+    int best_rank = 999999;
+    int primary_mid = 0;
+    uint32_t market_bits = 0; // bitmask of markets where this wallet appeared
+};
+
+struct Tier1Info {
+    bool pass = false;
+    double buy_age_d = 999.0;
+    double no_sell_pct = 0.0;
+    std::string drop_reason;
+};
+
+struct Tier2Info {
+    bool pass = false;
+    int mkts_30d = 0;
+    int closed_sample = 0;
+    std::string first_body;
+    std::string first_cursor;
+    std::string drop_reason;
+};
+
+struct EvaluatedWallet {
+    LbWallet lb;
+    double total_cost = 0.0, total_pnl = 0.0, roi_pct = 0.0, edge_pct = 0.0, event_z = 0.0;
+    double ex5_pnl = 0.0, ex5_pct = 0.0, core_pct = 0.0, no_sell_pct = 0.0, redeem_pct = 0.0;
+    double pnl_30d = 0.0, roi_30d = 0.0, avg_size_30d = 0.0, hedge_pct = 0.0, open_pnl = 0.0, open_loss_pct = 0.0;
+    double alpha_score = 0.0;
+    int events_count = 0, events_30d = 0, markets_count = 0, markets_30d = 0;
+    int streak_30d = 0, streak_total = 0;
+    int gates_passed = 0, gate_mask = 0;
+    std::string warnings;
+    std::string drop_stage;
+};
+
+static void emit_progress(double pct, const std::string& msg) {
+    std::printf("{\"type\":\"progress\",\"pct\":%.3f,\"msg\":\"%s\"}\n", pct, json_esc(msg).c_str());
+    std::fflush(stdout);
+}
+
+struct ScanParams {
+    std::vector<std::string> markets = {"WEATHER"};
+    std::string range = "CROSS_MA";
+    std::string order = "PNL";
+    int top_n = 100;
+    int window_days = 180;
+    int streams = ENGINE_CFG.max_concurrent_streams;
+    bool merge_vol = true;
+};
+
+static void run_scan(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& cache) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t cut_win = now_ts - static_cast<int64_t>(sp.window_days) * 86400LL;
+    const int64_t cut_30d = now_ts - 30LL * 86400LL;
+    http.rate_429 = 0;
+    http.http_calls = 0;
+    http.cache_hits = 0;
+
+    // Expand "ALL" to all 9 specialist markets
+    std::vector<std::string> mkts;
+    for (const auto& m : sp.markets) {
+        if (m == "ALL" || m == "ALL_MARKETS") {
+            mkts = {"WEATHER", "POLITICS", "SPORTS", "CRYPTO", "ECONOMICS", "FINANCE", "TECH", "CULTURE", "MENTIONS"};
+            break;
+        }
+        mkts.push_back(m);
+    }
+    if (mkts.empty()) mkts.push_back("WEATHER");
+
+    // ==================== STAGE 1: MULTI-MARKET HTTP/2 LEADERBOARD WAVE ====================
+    emit_progress(0.05, "⚡ Chặng 1: Quét HTTP/2 đa thị trường (" + std::to_string(mkts.size()) + " markets × Top " + std::to_string(sp.top_n) + ")...");
+
+    std::vector<std::string> periods = (sp.range == "CROSS_MA") ? std::vector<std::string>{"MONTH", "ALL"} : std::vector<std::string>{sp.range};
+    std::string norm_ord = (sp.order == "VOL") ? "VOLUME" : sp.order;
+    std::vector<std::string> orders = sp.merge_vol ? std::vector<std::string>{"PNL", "VOLUME"} : std::vector<std::string>{norm_ord};
+
+    struct LbReq { std::string market; int mid; std::string period; std::string order; };
+    std::vector<LbReq> lb_reqs;
+    std::vector<std::string> lb_urls, lb_keys;
+    const int per_n = std::min(500, std::max(50, sp.top_n));
+
+    for (const auto& m : mkts) {
+        int mid = pmgate::market_id_from_name(m);
+        for (const auto& per : periods) {
+            for (const auto& ord : orders) {
+                lb_reqs.push_back({m, mid, per, ord});
+                std::string url = "https://data-api.polymarket.com/v2/leaderboard?category=" + m +
+                                  "&time_period=" + per + "&order_by=" + ord + "&limit=" + std::to_string(per_n);
+                lb_urls.push_back(url);
+                lb_keys.push_back("lb_v11:" + m + ":" + per + ":" + ord + ":" + std::to_string(per_n));
+            }
+        }
+    }
+
+    std::vector<std::string> lb_bodies;
+    http.batch_get(lb_urls, lb_keys, &cache, now_ts, sp.streams, lb_bodies);
+
+    std::unordered_map<std::string, LbWallet> wmap;
+    wmap.reserve(lb_reqs.size() * 64);
+
+    for (size_t i = 0; i < lb_reqs.size(); ++i) {
+        if (lb_bodies[i].empty()) continue;
+        const int mid = lb_reqs[i].mid;
+        jscan::parse_data_array(lb_bodies[i], [&](std::string_view body, size_t& p) {
+            std::string addr, name;
+            double pnl = 0.0, vol = 0.0;
+            int rank = 999999;
+            while (p < body.size()) {
+                jscan::skip_ws(body, p);
+                if (p >= body.size() || body[p] == '}') { ++p; break; }
+                if (body[p] == ',') { ++p; continue; }
+                auto k = jscan::read_str(body, p);
+                jscan::skip_ws(body, p);
+                if (p < body.size() && body[p] == ':') ++p;
+                jscan::skip_ws(body, p);
+                if (k == "user_id" || k == "proxy_wallet" || k == "address") addr = to_lower_ascii(jscan::read_str(body, p));
+                else if (k == "user_name" || k == "name") name = std::string(jscan::read_str(body, p));
+                else if (k == "pnl" || k == "total_pnl") pnl = jscan::read_num(body, p);
+                else if (k == "volume" || k == "vol") vol = jscan::read_num(body, p);
+                else if (k == "rank") rank = static_cast<int>(jscan::read_num(body, p, 999999));
+                else jscan::skip_val(body, p);
+            }
+            if (!is_evm_addr(addr)) return;
+            auto& w = wmap[addr];
+            if (w.addr.empty()) {
+                w.addr = addr;
+                w.name = name.empty() ? addr.substr(0, 10) : name;
+                w.pnl = pnl;
+                w.vol = vol;
+                w.best_rank = rank;
+                w.primary_mid = mid;
+            } else {
+                if (pnl > w.pnl) { w.pnl = pnl; w.primary_mid = mid; }
+                if (vol > w.vol) w.vol = vol;
+                if (rank < w.best_rank) w.best_rank = rank;
+                if (w.name.size() <= 10 && !name.empty()) w.name = name;
+            }
+            w.market_bits |= (1u << mid);
+            w.pv = (w.vol > 1e-6) ? (w.pnl / w.vol) : 0.0;
+        });
+    }
+
+    const int total_lb = static_cast<int>(wmap.size());
+    std::vector<LbWallet> s1_pass;
+    std::vector<EvaluatedWallet> rejected;
+    s1_pass.reserve(wmap.size());
+    int drop_s1 = 0;
+
+    for (auto& [addr, w] : wmap) {
+        const auto& spec = pmgate::SPECS[w.primary_mid];
+        if (w.pnl >= spec.min_pnl && w.pv >= spec.min_pv) {
+            s1_pass.push_back(std::move(w));
+        } else {
+            ++drop_s1;
+            EvaluatedWallet ew;
+            ew.lb = std::move(w);
+            ew.drop_stage = "Chặng 1 (PnL/PV)";
+            rejected.push_back(std::move(ew));
+        }
+    }
+    std::sort(s1_pass.begin(), s1_pass.end(), [](const LbWallet& a, const LbWallet& b) { return a.pnl > b.pnl; });
+
+    // ==================== STAGE 2 (TIER 1): PARALLEL HTTP/2 ACTIVITY WAVE ====================
+    emit_progress(0.28, "⚡ Chặng 2: Kiểm tra Freshness & No-Sell (" + std::to_string(s1_pass.size()) + " ví, HTTP/2 multiplex)...");
+
+    std::vector<std::string> t1_urls, t1_keys;
+    t1_urls.reserve(s1_pass.size());
+    t1_keys.reserve(s1_pass.size());
+    for (const auto& w : s1_pass) {
+        t1_urls.push_back("https://data-api.polymarket.com/v2/activity?user=" + w.addr + "&type=TRADE&limit=100");
+        t1_keys.push_back("act100_v11:" + w.addr);
+    }
+    std::vector<std::string> t1_bodies;
+    http.batch_get(t1_urls, t1_keys, &cache, now_ts, sp.streams, t1_bodies);
+
+    std::vector<LbWallet> t1_pass;
+    std::vector<Tier1Info> t1_meta;
+    int drop_t1 = 0;
+
+    for (size_t i = 0; i < s1_pass.size(); ++i) {
+        const auto& spec = pmgate::SPECS[s1_pass[i].primary_mid];
+        int64_t latest_buy = 0;
+        int buys = 0, sells = 0;
+        if (!t1_bodies[i].empty()) {
+            jscan::parse_data_array(t1_bodies[i], [&](std::string_view body, size_t& p) {
+                int64_t ts = 0;
+                std::string side;
+                while (p < body.size()) {
+                    jscan::skip_ws(body, p);
+                    if (p >= body.size() || body[p] == '}') { ++p; break; }
+                    if (body[p] == ',') { ++p; continue; }
+                    auto k = jscan::read_str(body, p);
+                    jscan::skip_ws(body, p);
+                    if (p < body.size() && body[p] == ':') ++p;
+                    jscan::skip_ws(body, p);
+                    if (k == "timestamp") ts = static_cast<int64_t>(jscan::read_num(body, p));
+                    else if (k == "side") side = std::string(jscan::read_str(body, p));
+                    else jscan::skip_val(body, p);
+                }
+                if (side == "BUY") { ++buys; if (ts > latest_buy) latest_buy = ts; }
+                else if (side == "SELL") { ++sells; }
+            });
+        }
+        double age_d = (latest_buy > 0) ? (static_cast<double>(now_ts - latest_buy) / 86400.0) : 999.0;
+        double ns_pct = (buys + sells > 0) ? (100.0 * static_cast<double>(buys) / static_cast<double>(buys + sells)) : 0.0;
+        if (age_d <= spec.max_buy_age_d && ns_pct >= spec.min_nosell_pct) {
+            t1_pass.push_back(s1_pass[i]);
+            t1_meta.push_back({true, age_d, ns_pct, ""});
+        } else {
+            ++drop_t1;
+            EvaluatedWallet ew;
+            ew.lb = s1_pass[i];
+            ew.no_sell_pct = ns_pct;
+            ew.drop_stage = age_d > spec.max_buy_age_d ? "Chặng 2 (BUY cũ)" : "Chặng 2 (Bán non)";
+            rejected.push_back(std::move(ew));
+        }
+    }
+
+    // ==================== STAGE 3 (TIER 2): SETTLED SNAPSHOT & 30D BOT CAP ====================
+    emit_progress(0.52, "⚡ Chặng 3: Snapshot kèo đóng & lọc Bot 30d (" + std::to_string(t1_pass.size()) + " ví)...");
+
+    std::vector<std::string> t2_urls, t2_keys;
+    t2_urls.reserve(t1_pass.size());
+    t2_keys.reserve(t1_pass.size());
+    for (const auto& w : t1_pass) {
+        t2_urls.push_back("https://data-api.polymarket.com/v2/positions?user=" + w.addr + "&status=CLOSED&limit=500&sort_by=TIMESTAMP&sort_direction=DESC");
+        t2_keys.push_back("cl500_p0_v11:" + w.addr);
+    }
+    std::vector<std::string> t2_bodies;
+    http.batch_get(t2_urls, t2_keys, &cache, now_ts, sp.streams, t2_bodies);
+
+    struct T3Wallet {
+        LbWallet lb;
+        Tier1Info t1;
+        std::vector<std::string> closed_pages;
+        std::string next_cursor;
+    };
+    std::vector<T3Wallet> t3_list;
+    int drop_t2 = 0;
+
+    for (size_t i = 0; i < t1_pass.size(); ++i) {
+        const auto& spec = pmgate::SPECS[t1_pass[i].primary_mid];
+        int cnt_total = 0, cnt_30d = 0;
+        std::string next_cur;
+        if (!t2_bodies[i].empty()) {
+            next_cur = jscan::parse_data_array(t2_bodies[i], [&](std::string_view body, size_t& p) {
+                int64_t ts = 0;
+                while (p < body.size()) {
+                    jscan::skip_ws(body, p);
+                    if (p >= body.size() || body[p] == '}') { ++p; break; }
+                    if (body[p] == ',') { ++p; continue; }
+                    auto k = jscan::read_str(body, p);
+                    jscan::skip_ws(body, p);
+                    if (p < body.size() && body[p] == ':') ++p;
+                    jscan::skip_ws(body, p);
+                    if (k == "last_event_at") ts = static_cast<int64_t>(jscan::read_num(body, p));
+                    else jscan::skip_val(body, p);
+                }
+                ++cnt_total;
+                if (ts >= cut_30d) ++cnt_30d;
+            });
+        }
+        if (cnt_total >= 15 && cnt_30d <= spec.max_30d_mkts) {
+            T3Wallet tw;
+            tw.lb = t1_pass[i];
+            tw.t1 = t1_meta[i];
+            tw.closed_pages.push_back(std::move(t2_bodies[i]));
+            tw.next_cursor = std::move(next_cur);
+            t3_list.push_back(std::move(tw));
+        } else {
+            ++drop_t2;
+            EvaluatedWallet ew;
+            ew.lb = t1_pass[i];
+            ew.no_sell_pct = t1_meta[i].no_sell_pct;
+            ew.drop_stage = cnt_total < 15 ? "Chặng 3 (Ít kèo đóng)" : "Chặng 3 (Bot > cap 30d)";
+            rejected.push_back(std::move(ew));
+        }
+    }
+
+    // ==================== STAGE 4 (TIER 3): PARALLEL PAGINATION + OPEN + FTLC SOA EVAL ====================
+    emit_progress(0.72, "⚡ Chặng 4: Kiểm toán sâu & FTLC SoA/pmgate (" + std::to_string(t3_list.size()) + " ví)...");
+
+    // Parallel open positions wave
+    std::vector<std::string> op_urls, op_keys;
+    op_urls.reserve(t3_list.size());
+    op_keys.reserve(t3_list.size());
+    for (const auto& tw : t3_list) {
+        op_urls.push_back("https://data-api.polymarket.com/v2/positions?user=" + tw.lb.addr + "&status=OPEN&limit=200");
+        op_keys.push_back("op200_v11:" + tw.lb.addr);
+    }
+    std::vector<std::string> op_bodies;
+    http.batch_get(op_urls, op_keys, &cache, now_ts, sp.streams, op_bodies);
+
+    // Parallel batched closed-position pagination (up to 7 extra pages = 800 closed positions per wallet)
+    for (int pg = 1; pg <= 2; ++pg) {
+        std::vector<size_t> need_idx;
+        std::vector<std::string> pg_urls, pg_keys;
+        for (size_t i = 0; i < t3_list.size(); ++i) {
+            if (!t3_list[i].next_cursor.empty()) {
+                need_idx.push_back(i);
+                pg_urls.push_back("https://data-api.polymarket.com/v2/positions?user=" + t3_list[i].lb.addr +
+                                  "&status=CLOSED&limit=500&sort_by=TIMESTAMP&sort_direction=DESC&cursor=" + http.url_encode(t3_list[i].next_cursor));
+                pg_keys.push_back("cl500_p" + std::to_string(pg) + "_v11:" + t3_list[i].lb.addr + ":" + t3_list[i].next_cursor.substr(0, 16));
+            }
+        }
+        if (need_idx.empty()) break;
+        std::vector<std::string> pg_bodies;
+        http.batch_get(pg_urls, pg_keys, &cache, now_ts, sp.streams, pg_bodies);
+        for (size_t k = 0; k < need_idx.size(); ++k) {
+            size_t idx = need_idx[k];
+            if (pg_bodies[k].empty()) { t3_list[idx].next_cursor.clear(); continue; }
+            int64_t min_ts = now_ts;
+            int cnt = 0;
+            std::string nc = jscan::parse_data_array(pg_bodies[k], [&](std::string_view body, size_t& p) {
+                int64_t ts = now_ts;
+                while (p < body.size()) {
+                    jscan::skip_ws(body, p);
+                    if (p >= body.size() || body[p] == '}') { ++p; break; }
+                    if (body[p] == ',') { ++p; continue; }
+                    auto key = jscan::read_str(body, p);
+                    jscan::skip_ws(body, p);
+                    if (p < body.size() && body[p] == ':') ++p;
+                    jscan::skip_ws(body, p);
+                    if (key == "last_event_at") ts = static_cast<int64_t>(jscan::read_num(body, p, static_cast<double>(now_ts)));
+                    else jscan::skip_val(body, p);
+                }
+                if (ts < min_ts) min_ts = ts;
+                ++cnt;
+            });
+            t3_list[idx].closed_pages.push_back(std::move(pg_bodies[k]));
+            t3_list[idx].next_cursor = (cnt >= 500 && min_ts >= cut_win) ? std::move(nc) : std::string{};
+        }
+    }
+
+    emit_progress(0.92, "⚡ FTLC SoA + pmgate + DFA Regex chấm điểm " + std::to_string(t3_list.size()) + " ví...");
+
+    std::vector<EvaluatedWallet> candidates;
+    candidates.reserve(t3_list.size());
+    const int n_buckets = std::max(1, std::min(6, sp.window_days / 30));
+
+    for (size_t i = 0; i < t3_list.size(); ++i) {
+        auto& tw = t3_list[i];
+        const int mid = tw.lb.primary_mid;
+        const auto& spec = pmgate::SPECS[mid];
+
+        // Open unrealized PnL + hedge detection
+        double open_unr = 0.0;
+        std::unordered_map<std::string, uint8_t> cond_sides;
+        if (i < op_bodies.size() && !op_bodies[i].empty()) {
+            jscan::parse_data_array(op_bodies[i], [&](std::string_view body, size_t& p) {
+                double unr = 0.0;
+                std::string cid;
+                int oi = 0;
+                while (p < body.size()) {
+                    jscan::skip_ws(body, p);
+                    if (p >= body.size() || body[p] == '}') { ++p; break; }
+                    if (body[p] == ',') { ++p; continue; }
+                    auto k = jscan::read_str(body, p);
+                    jscan::skip_ws(body, p);
+                    if (p < body.size() && body[p] == ':') ++p;
+                    jscan::skip_ws(body, p);
+                    if (k == "unrealized_pnl") unr = jscan::read_num(body, p);
+                    else if (k == "condition_id") cid = std::string(jscan::read_str(body, p));
+                    else if (k == "outcome_index") oi = static_cast<int>(jscan::read_num(body, p));
+                    else jscan::skip_val(body, p);
+                }
+                open_unr += unr;
+                if (!cid.empty()) cond_sides[cid] |= static_cast<uint8_t>(1u << (oi & 1));
+            });
+        }
+
+        // Parse closed pages straight into FTLC `soa::Vector<PosSoA>`!
+        soa::Vector<PosSoA> vec;
+        vec.reserve(256);
+        int hedged_conds = 0, total_conds = 0;
+        std::unordered_map<std::string, uint8_t> cl_sides;
+
+        struct EvAgg { double pnl = 0.0, cost = 0.0, weighted_p = 0.0, max_size = 0.0, sum_p = 0.0; int legs = 0; bool in_30d = false; };
+        std::unordered_map<uint64_t, EvAgg> evmap;
+        evmap.reserve(256);
+        double bucket_pnl[6] = {0, 0, 0, 0, 0, 0};
+        bool bucket_act[6] = {false, false, false, false, false, false};
+
+        for (const auto& pg : tw.closed_pages) {
+            jscan::parse_data_array(pg, [&](std::string_view body, size_t& p) {
+                double total_size = 0.0, avg_price = 0.5, total_cost = 0.0, rpnl = 0.0, cur_price = 0.0;
+                int64_t ts = 0;
+                bool redeemable = false;
+                int oi = 0;
+                std::string_view title, ev_slug, cid;
+                while (p < body.size()) {
+                    jscan::skip_ws(body, p);
+                    if (p >= body.size() || body[p] == '}') { ++p; break; }
+                    if (body[p] == ',') { ++p; continue; }
+                    auto k = jscan::read_str(body, p);
+                    jscan::skip_ws(body, p);
+                    if (p < body.size() && body[p] == ':') ++p;
+                    jscan::skip_ws(body, p);
+                    if (k == "total_size") total_size = jscan::read_num(body, p);
+                    else if (k == "avg_price") avg_price = jscan::read_num(body, p, 0.5);
+                    else if (k == "total_cost_usdc") total_cost = jscan::read_num(body, p);
+                    else if (k == "realized_pnl") rpnl = jscan::read_num(body, p);
+                    else if (k == "current_price") cur_price = jscan::read_num(body, p);
+                    else if (k == "last_event_at") ts = static_cast<int64_t>(jscan::read_num(body, p));
+                    else if (k == "redeemable") redeemable = jscan::read_bool(body, p);
+                    else if (k == "outcome_index") oi = static_cast<int>(jscan::read_num(body, p));
+                    else if (k == "title") title = jscan::read_str(body, p);
+                    else if (k == "event_slug") ev_slug = jscan::read_str(body, p);
+                    else if (k == "condition_id") cid = jscan::read_str(body, p);
+                    else jscan::skip_val(body, p);
+                }
+                if (ts < cut_win) return;
+                double cost = std::max(total_cost, total_size * avg_price);
+                if (cost < 0.5) return;
+
+                // FTLC compile-time DFA regex auto-tags secondary markets!
+                int cls = classify_title_dfa(title);
+                if (cls < 9) tw.lb.market_bits |= (1u << cls);
+                uint64_t eh = event_cluster_hash_dfa(ev_slug, title, mid);
+
+                uint32_t fl = 0;
+                if (rpnl > 0.0) fl |= 1u;
+                if (avg_price >= 0.20 && avg_price <= 0.80) fl |= 2u;
+                if (ts >= cut_30d) fl |= 4u;
+                if (redeemable || cur_price >= 0.98 || cur_price <= 0.02) fl |= 8u;
+
+                vec.push_back(PosSoA{cost, rpnl, avg_price, eh, ts, fl});
+
+                auto& e = evmap[eh];
+                double ep = (avg_price > 0.01 && avg_price < 0.99) ? avg_price : 0.5;
+                e.pnl += rpnl;
+                e.cost += cost;
+                e.weighted_p += cost * ep;
+                if (total_size > e.max_size) e.max_size = total_size;
+                e.sum_p += ep;
+                e.legs++;
+                if (ts >= cut_30d) e.in_30d = true;
+
+                int64_t age_s = now_ts - ts;
+                if (age_s >= 0) {
+                    int b = static_cast<int>(age_s / (30LL * 86400LL));
+                    if (b >= 0 && b < n_buckets) { bucket_pnl[b] += rpnl; bucket_act[b] = true; }
+                }
+                if (!cid.empty()) cl_sides[std::string(cid)] |= static_cast<uint8_t>(1u << (oi & 1));
+            });
+        }
+
+        for (const auto& [c, mask] : cl_sides) { ++total_conds; if (mask == 3) ++hedged_conds; }
+        double hedge_pct = (total_conds > 0) ? (100.0 * static_cast<double>(hedged_conds) / static_cast<double>(total_conds)) : 0.0;
+
+        // FTLC SoA columnar vectorized hot reduction!
+        const HotSoAAccum acc = reduce_pos_soa_hot(
+            vec.cost().data(), vec.pnl().data(), vec.avg_price().data(), vec.flags().data(), vec.size()
+        );
+
+        std::vector<double> ev_pnls;
+        ev_pnls.reserve(evmap.size());
+        double ev_exp = 0.0, ev_var = 0.0, ev_act = 0.0, ev_edge_num = 0.0;
+        int ev_30d = 0;
+        for (const auto& [h, e] : evmap) {
+            ev_pnls.push_back(e.pnl);
+            if (e.in_30d) ++ev_30d;
+            double p_ev = (spec.mutually_exclusive && e.max_size > 1e-6)
+                ? std::fmin(0.95, std::fmax(0.05, e.cost / e.max_size))
+                : std::fmin(0.95, std::fmax(0.05, e.cost > 1e-6 ? (e.weighted_p / e.cost) : (e.sum_p / std::max(1, e.legs))));
+            double won = (e.pnl > 0.0) ? 1.0 : 0.0;
+            ev_exp += p_ev;
+            ev_var += p_ev * (1.0 - p_ev);
+            ev_act += won;
+            ev_edge_num += (won - p_ev);
+        }
+
+        const int n_ev = static_cast<int>(evmap.size());
+        const double ev_z = (ev_var > 1e-6) ? ((ev_act - ev_exp) / std::sqrt(ev_var)) : 0.0;
+        const double edge_pct = (n_ev > 0) ? (100.0 * ev_edge_num / static_cast<double>(n_ev)) : 0.0;
+        const double roi_pct = (acc.total_cost > 1e-6) ? (100.0 * acc.total_pnl / acc.total_cost) : 0.0;
+        const double core_pct = (acc.total_cost > 1e-6) ? (100.0 * acc.core_cost / acc.total_cost) : 0.0;
+        const double redeem_pct = (acc.count_total > 0) ? (100.0 * static_cast<double>(acc.redeem_cnt) / static_cast<double>(acc.count_total)) : 0.0;
+
+        std::sort(ev_pnls.begin(), ev_pnls.end(), std::greater<double>());
+        double top5 = 0.0;
+        for (size_t k = 0; k < std::min<size_t>(5, ev_pnls.size()); ++k) if (ev_pnls[k] > 0.0) top5 += ev_pnls[k];
+        const double ex5_pnl = acc.total_pnl - top5;
+        const double ex5_pct = (acc.total_pnl > 1e-6) ? (100.0 * ex5_pnl / acc.total_pnl) : 0.0;
+
+        int st_pos = 0, st_act = 0;
+        for (int b = 0; b < n_buckets; ++b) if (bucket_act[b]) { ++st_act; if (bucket_pnl[b] > 0.0) ++st_pos; }
+        const double open_loss_pct = (open_unr < 0.0 && acc.total_pnl > 1e-6) ? (100.0 * (-open_unr) / acc.total_pnl) : 0.0;
+
+        // 4-Gate check using FTLC `pmgate` compiled market spec
+        const bool g1 = (n_ev >= spec.min_events) && (acc.total_cost >= 1500.0) && (acc.count_total >= 35);
+        const bool g2 = (tw.t1.no_sell_pct >= spec.min_nosell_pct) && (redeem_pct >= 50.0);
+        const bool g3 = (roi_pct >= spec.min_roi) && (edge_pct >= spec.min_edge) && (ev_z >= spec.min_z);
+        const bool g4 = (core_pct >= spec.min_core_pct) && (hedge_pct <= spec.max_hedge_pct) &&
+                        (ex5_pct >= 10.0) && (open_loss_pct <= spec.max_open_loss_pct);
+
+        EvaluatedWallet ew;
+        ew.lb = tw.lb;
+        ew.total_cost = acc.total_cost;
+        ew.total_pnl = acc.total_pnl;
+        ew.roi_pct = roi_pct;
+        ew.edge_pct = edge_pct;
+        ew.event_z = ev_z;
+        ew.ex5_pnl = ex5_pnl;
+        ew.ex5_pct = ex5_pct;
+        ew.core_pct = core_pct;
+        ew.no_sell_pct = tw.t1.no_sell_pct;
+        ew.redeem_pct = redeem_pct;
+        ew.pnl_30d = acc.pnl_30d;
+        ew.roi_30d = (acc.cost_30d > 1e-6) ? (100.0 * acc.pnl_30d / acc.cost_30d) : 0.0;
+        ew.avg_size_30d = (acc.count_30d > 0) ? (acc.cost_30d / acc.count_30d) : 0.0;
+        ew.hedge_pct = hedge_pct;
+        ew.open_pnl = open_unr;
+        ew.open_loss_pct = open_loss_pct;
+        ew.events_count = n_ev;
+        ew.events_30d = ev_30d;
+        ew.markets_count = acc.count_total;
+        ew.markets_30d = acc.count_30d;
+        ew.streak_30d = st_pos;
+        ew.streak_total = st_act;
+        ew.gate_mask = (g1 ? 1 : 0) | (g2 ? 2 : 0) | (g3 ? 4 : 0) | (g4 ? 8 : 0);
+        ew.gates_passed = (g1 ? 1 : 0) + (g2 ? 1 : 0) + (g3 ? 1 : 0) + (g4 ? 1 : 0);
+        ew.alpha_score = pmgate::eval_alpha_score(
+            mid, ev_z, edge_pct, roi_pct, ex5_pct, core_pct,
+            hedge_pct, open_loss_pct, static_cast<double>(st_pos),
+            static_cast<double>(n_ev), tw.t1.no_sell_pct, acc.total_pnl
+        );
+
+        std::string wtxt;
+        if (!g1) wtxt += "L1(Ev=" + std::to_string(n_ev) + ") ";
+        if (!g2) wtxt += "L2(NoSell=" + std::to_string(static_cast<int>(tw.t1.no_sell_pct)) + "%) ";
+        if (!g3) wtxt += "L3(Z=" + std::to_string(ev_z).substr(0, 4) + ") ";
+        if (!g4) wtxt += "L4(Core=" + std::to_string(static_cast<int>(core_pct)) + "%/Hdg=" + std::to_string(static_cast<int>(hedge_pct)) + "%) ";
+        ew.warnings = wtxt;
+
+        if (ew.gates_passed >= 3) candidates.push_back(std::move(ew));
+        else {
+            ew.drop_stage = "Chặng 4 (" + std::to_string(ew.gates_passed) + "/4 lưới)";
+            rejected.push_back(std::move(ew));
+        }
+    }
+
+    // Sort candidates by (gates_passed desc, alpha_score desc, event_z desc)
+    std::sort(candidates.begin(), candidates.end(), [](const EvaluatedWallet& a, const EvaluatedWallet& b) {
+        if (a.gates_passed != b.gates_passed) return a.gates_passed > b.gates_passed;
+        if (std::fabs(a.alpha_score - b.alpha_score) > 0.01) return a.alpha_score > b.alpha_score;
+        return a.event_z > b.event_z;
+    });
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double emax_z = calc_emax_z(std::max(2, total_lb));
+    const double fwer_z = calc_fwer_z(std::max(2, total_lb), 0.05);
+
+    int pass4 = 0, pass3 = 0;
+    for (const auto& c : candidates) { if (c.gates_passed == 4) ++pass4; else ++pass3; }
+
+    auto format_markets = [](uint32_t bits) -> std::string {
+        std::string out = "[";
+        bool first = true;
+        for (int m = 0; m < pmgate::MARKET_COUNT; ++m) {
+            if (bits & (1u << m)) {
+                if (!first) out += ",";
+                first = false;
+                out += "\""; out += pmgate::SPECS[m].name; out += "\"";
+            }
+        }
+        out += "]";
+        return out;
+    };
+
+    // Emit final JSON result line
+    std::ostringstream oss;
+    oss << "{\"type\":\"result\",\"engine\":\"FTLC-0.6.1 (soa·re·pmgate·sql·toml·layout) + HTTP/2 Multiplex\","
+        << "\"elapsed\":" << elapsed << ",\"total_lb\":" << total_lb
+        << ",\"drop_s1\":" << drop_s1 << ",\"drop_t1\":" << drop_t1 << ",\"drop_t2\":" << drop_t2
+        << ",\"t3_audited\":" << t3_list.size() << ",\"pass4\":" << pass4 << ",\"pass3\":" << pass3
+        << ",\"emax_z\":" << emax_z << ",\"fwer_z\":" << fwer_z
+        << ",\"rate_429\":" << http.rate_429 << ",\"http_calls\":" << http.http_calls
+        << ",\"cache_hits\":" << http.cache_hits << ",\"cached\":" << cache.count()
+        << ",\"markets_scanned\":[";
+    for (size_t i = 0; i < mkts.size(); ++i) {
+        if (i) oss << ",";
+        oss << "\"" << json_esc(mkts[i]) << "\"";
+    }
+    oss << "],\"candidates\":[";
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
+        if (i) oss << ",";
+        oss << "{\"addr\":\"" << c.lb.addr << "\",\"name\":\"" << json_esc(c.lb.name)
+            << "\",\"primary_market\":\"" << pmgate::SPECS[c.lb.primary_mid].name
+            << "\",\"markets\":" << format_markets(c.lb.market_bits)
+            << ",\"gates\":" << c.gates_passed << ",\"gate_mask\":" << c.gate_mask
+            << ",\"alpha_score\":" << c.alpha_score
+            << ",\"pnl\":" << c.total_pnl << ",\"lb_pnl\":" << c.lb.pnl
+            << ",\"roi\":" << c.roi_pct << ",\"edge\":" << c.edge_pct
+            << ",\"z\":" << c.event_z << ",\"z_delta\":" << (c.event_z - emax_z)
+            << ",\"ex5_pnl\":" << c.ex5_pnl << ",\"ex5_pct\":" << c.ex5_pct
+            << ",\"pnl_30d\":" << c.pnl_30d << ",\"roi_30d\":" << c.roi_30d
+            << ",\"size_30d\":" << c.avg_size_30d
+            << ",\"streak\":\"" << c.streak_30d << "/" << c.streak_total << "\""
+            << ",\"events\":" << c.events_count << ",\"events_30d\":" << c.events_30d
+            << ",\"markets_cnt\":" << c.markets_count << ",\"markets_30d\":" << c.markets_30d
+            << ",\"no_sell\":" << c.no_sell_pct << ",\"redeem\":" << c.redeem_pct
+            << ",\"core_pct\":" << c.core_pct << ",\"hedge_pct\":" << c.hedge_pct
+            << ",\"open_pnl\":" << c.open_pnl << ",\"open_loss_pct\":" << c.open_loss_pct
+            << ",\"warnings\":\"" << json_esc(c.warnings) << "\"}";
+    }
+    oss << "],\"rejected_count\":" << rejected.size() << ",\"rejected\":[";
+    size_t rmax = std::min<size_t>(250, rejected.size());
+    for (size_t i = 0; i < rmax; ++i) {
+        const auto& r = rejected[i];
+        if (i) oss << ",";
+        oss << "{\"addr\":\"" << r.lb.addr << "\",\"name\":\"" << json_esc(r.lb.name)
+            << "\",\"primary_market\":\"" << pmgate::SPECS[r.lb.primary_mid].name
+            << "\",\"lb_pnl\":" << r.lb.pnl << ",\"z\":" << r.event_z
+            << ",\"alpha_score\":" << r.alpha_score
+            << ",\"stage\":\"" << json_esc(r.drop_stage) << "\"}";
+    }
+    oss << "]}\n";
+    std::string out_line = oss.str();
+    std::fwrite(out_line.data(), 1, out_line.size(), stdout);
+    std::fflush(stdout);
+}
+
+static std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t p = 0;
+    while (p <= s.size()) {
+        size_t c = s.find(',', p);
+        std::string tok = (c == std::string::npos) ? s.substr(p) : s.substr(p, c - p);
+        if (!tok.empty()) out.push_back(tok);
+        if (c == std::string::npos) break;
+        p = c + 1;
+    }
+    return out;
+}
+
+int main(int argc, char** argv) {
+    DynLibs lib;
+    if (!lib.init()) {
+        std::fprintf(stderr, "FTLC -fdlopen failed to load libcurl/libsqlite3/libz\n");
+        return 1;
+    }
+
+    ScanParams sp;
+    std::string db_path = "data/wallet_finder_v11.sqlite";
+    bool daemon = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--daemon") daemon = true;
+        else if ((a == "--markets" || a == "--category") && i + 1 < argc) sp.markets = split_csv(argv[++i]);
+        else if (a == "--range" && i + 1 < argc) sp.range = argv[++i];
+        else if (a == "--order" && i + 1 < argc) sp.order = argv[++i];
+        else if (a == "--top" && i + 1 < argc) sp.top_n = std::atoi(argv[++i]);
+        else if (a == "--window" && i + 1 < argc) sp.window_days = std::atoi(argv[++i]);
+        else if ((a == "--streams" || a == "--workers") && i + 1 < argc) sp.streams = std::atoi(argv[++i]);
+        else if (a == "--merge-vol" && i + 1 < argc) sp.merge_vol = (std::atoi(argv[++i]) != 0);
+        else if (a == "--db" && i + 1 < argc) db_path = argv[++i];
+    }
+
+    TwoLayerCache cache;
+    cache.open(&lib, db_path);
+    Http2Reactor http;
+    if (!http.init(&lib, std::max(16, sp.streams), ENGINE_CFG.max_host_connections)) {
+        std::fprintf(stderr, "Http2Reactor init failed\n");
+        return 2;
+    }
+
+    if (!daemon) {
+        run_scan(sp, http, cache);
+        return 0;
+    }
+
+    // Persistent Warm Daemon Mode: keeps HTTP/2 TLS pool + RAM cache hot across scans!
+    std::printf("{\"type\":\"ready\",\"cached\":%lld,\"streams\":%d,\"markets\":%d}\n",
+                static_cast<long long>(cache.count()), ENGINE_CFG.max_concurrent_streams, pmgate::MARKET_COUNT);
+    std::fflush(stdout);
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        if (line.contains("\"cache_stats\"")) {
+            std::printf("{\"type\":\"cache_stats\",\"cached\":%lld,\"ram\":%zu}\n",
+                        static_cast<long long>(cache.count()), cache.ram.size());
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.contains("\"cache_clear\"")) {
+            cache.clear();
+            std::printf("{\"type\":\"cache_clear\",\"ok\":true,\"cached\":0}\n");
+            std::fflush(stdout);
+            continue;
+        }
+        // Parse lightweight scan command: SCAN|MARKETS|RANGE|ORDER|TOP|WINDOW|STREAMS|MERGE_VOL
+        if (line.rfind("SCAN|", 0) == 0) {
+            std::vector<std::string> parts;
+            size_t p = 0;
+            while (p <= line.size()) {
+                size_t b = line.find('|', p);
+                parts.push_back(b == std::string::npos ? line.substr(p) : line.substr(p, b - p));
+                if (b == std::string::npos) break;
+                p = b + 1;
+            }
+            if (parts.size() >= 8) {
+                ScanParams csp;
+                csp.markets = split_csv(parts[1]);
+                csp.range = parts[2];
+                csp.order = parts[3];
+                csp.top_n = std::atoi(parts[4].c_str());
+                csp.window_days = std::atoi(parts[5].c_str());
+                csp.streams = std::atoi(parts[6].c_str());
+                csp.merge_vol = (std::atoi(parts[7].c_str()) != 0);
+                run_scan(csp, http, cache);
+            }
+        }
+    }
+    return 0;
+}

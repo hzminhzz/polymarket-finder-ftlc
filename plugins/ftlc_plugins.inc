@@ -1,0 +1,8 @@
+#include "data/json.cpp"
+#include "data/csv.cpp"
+#include "data/toml.cpp"
+#include "sql/sql.cpp"
+#include "regex/re.cpp"
+#include "soa/soa.cpp"
+#include "layout/layout.cpp"
+#include "pmgate_plugin.cpp"

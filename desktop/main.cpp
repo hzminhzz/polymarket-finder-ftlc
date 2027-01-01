@@ -1,0 +1,830 @@
+#include <shadcn/shadcn.hpp>
+
+#include <QApplication>
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFont>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QMainWindow>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include <QSpinBox>
+#include <QStandardItem>
+#include <QStandardItemModel>
+#include <QTextStream>
+#include <QTimer>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QWidget>
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <vector>
+
+using namespace shadcn;
+
+namespace {
+
+struct MarketMeta {
+    const char* id;
+    const char* label;
+};
+
+constexpr MarketMeta kMarkets[] = {
+    {"ALL", "🔥 ALL 9"},
+    {"WEATHER", "🌦️ Weather"},
+    {"POLITICS", "🏛️ Politics"},
+    {"SPORTS", "⚽ Sports"},
+    {"CRYPTO", "₿ Crypto"},
+    {"ECONOMICS", "📊 Economics"},
+    {"FINANCE", "💹 Finance"},
+    {"TECH", "🤖 Tech"},
+    {"CULTURE", "🎬 Culture"},
+    {"MENTIONS", "🗣️ Mentions"},
+    {"OVERALL", "🌐 Overall"},
+};
+
+QString fmtUsd(double v) {
+    QString sign = v < 0 ? "-" : "+";
+    double a = std::abs(v);
+    if (a >= 1e6) return sign + "$" + QString::number(a / 1e6, 'f', 2) + "M";
+    if (a >= 1e3) return sign + "$" + QString::number(a / 1e3, 'f', 1) + "k";
+    return sign + "$" + QString::number(a, 'f', 0);
+}
+
+QString findDaemonBinary() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+#ifdef Q_OS_WIN
+    const QString exeName = "pm_wallet_ftlc.exe";
+#else
+    const QString exeName = "pm_wallet_ftlc";
+#endif
+    const QStringList candidates = {
+        appDir + "/" + exeName,
+        appDir + "/../" + exeName,
+        appDir + "/../../build/" + exeName,
+        QDir::currentPath() + "/build/" + exeName,
+        QDir::currentPath() + "/" + exeName,
+    };
+    for (const auto& p : candidates) {
+        if (QFileInfo::exists(p) && QFileInfo(p).isExecutable()) return QFileInfo(p).canonicalFilePath();
+    }
+    return exeName;
+}
+
+class PolymarketWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit PolymarketWindow(QWidget* parent = nullptr) : QMainWindow(parent) {
+        setWindowTitle("Polymarket Pro Wallet Finder v11 — FTLC Turbo + chadcn Native");
+        resize(1480, 900);
+
+        auto* root = new QWidget(this);
+        auto* rootLay = new QHBoxLayout(root);
+        rootLay->setContentsMargins(0, 0, 0, 0);
+        rootLay->setSpacing(0);
+        setCentralWidget(root);
+
+        sonner_ = new Sonner(this);
+        sonner_->attachTo(*this, ToastPosition::BottomRight);
+
+        // ==================== LEFT SIDEBAR ====================
+        auto* sidebar = new QFrame(root);
+        sidebar->setFixedWidth(275);
+        auto* sbLay = new QVBoxLayout(sidebar);
+        sbLay->setContentsMargins(14, 16, 14, 16);
+        sbLay->setSpacing(12);
+
+        auto* sbTitle = new QLabel("⚡ Finder v11 FTLC", sidebar);
+        QFont tf = sbTitle->font(); tf.setPointSize(14); tf.setBold(true);
+        sbTitle->setFont(tf);
+        sbLay->addWidget(sbTitle);
+
+        auto* sbPill = new Badge("FTLC 0.6.1 • 8 Plugins", sidebar);
+        sbPill->setVariant(Variant::Secondary);
+        sbLay->addWidget(sbPill);
+
+        sbLay->addWidget(new Separator(Qt::Horizontal, sidebar));
+
+        auto* winLbl = new QLabel("Cửa sổ dữ liệu (ngày)", sidebar);
+        sbLay->addWidget(winLbl);
+        windowSel_ = new Select(sidebar);
+        windowSel_->addItem("90 ngày gần nhất", 90);
+        windowSel_->addItem("180 ngày gần nhất", 180);
+        windowSel_->addItem("365 ngày gần nhất", 365);
+        windowSel_->setCurrentIndex(1);
+        sbLay->addWidget(windowSel_);
+
+        streamsLbl_ = new QLabel("Luồng HTTP/2 Multiplex: 64", sidebar);
+        sbLay->addWidget(streamsLbl_);
+        streamsSlider_ = new Slider(16.0, 128.0, sidebar);
+        streamsSlider_->setValues({64.0});
+        connect(streamsSlider_, &Slider::valuesChanged, this, [this](const QVector<double>& vals) {
+            if (!vals.isEmpty()) {
+                int v = static_cast<int>(vals[0]);
+                streamsLbl_->setText(QString("Luồng HTTP/2 Multiplex: %1").arg(v));
+            }
+        });
+        sbLay->addWidget(streamsSlider_);
+
+        auto* ftlcCard = new Card(sidebar);
+        ftlcCard->setTitle("FTLC 0.6.1 Plugin Core");
+        ftlcCard->setDescription("soa · re · pmgate · sql · toml · layout");
+        auto* ftlcInfo = new QLabel(
+            "• SoA SIMD hot kernel (313B, 0 alloc)\n"
+            "• pmgate: 10 thị trường + Alpha 0–100\n"
+            "• re: DFA Regex gom kèo & tag\n"
+            "• HTTP/2 Multiplex + AIMD 0×429", ftlcCard);
+        ftlcInfo->setWordWrap(true);
+        ftlcCard->content().addWidget(ftlcInfo);
+        sbLay->addWidget(ftlcCard);
+
+        auto* cacheCard = new Card(sidebar);
+        cacheCard->setTitle("RAM + SQLite3 WAL Cache");
+        cacheLbl_ = new QLabel("Đang kiểm tra cache...", cacheCard);
+        cacheCard->content().addWidget(cacheLbl_);
+        auto* clearBtn = new Button("🗑️ Xóa Cache", cacheCard);
+        clearBtn->setVariant(Variant::Outline);
+        clearBtn->setButtonSize(ButtonSize::Sm);
+        connect(clearBtn, &QPushButton::clicked, this, &PolymarketWindow::clearCache);
+        cacheCard->content().addWidget(clearBtn);
+        sbLay->addWidget(cacheCard);
+
+        sbLay->addStretch();
+        rootLay->addWidget(sidebar);
+        rootLay->addWidget(new Separator(Qt::Vertical, root));
+
+        // ==================== MAIN CONTENT ====================
+        auto* mainW = new QWidget(root);
+        auto* mainLay = new QVBoxLayout(mainW);
+        mainLay->setContentsMargins(18, 14, 18, 14);
+        mainLay->setSpacing(10);
+
+        // Header Row
+        auto* hdrRow = new QHBoxLayout();
+        auto* titleLbl = new QLabel("⚡ Polymarket Pro Wallet Finder v11", mainW);
+        QFont hf = titleLbl->font(); hf.setPointSize(18); hf.setBold(true);
+        titleLbl->setFont(hf);
+        hdrRow->addWidget(titleLbl);
+        daemonBadge_ = new Badge("HTTP/2 Daemon: Starting...", mainW);
+        daemonBadge_->setVariant(Variant::Outline);
+        hdrRow->addWidget(daemonBadge_);
+        hdrRow->addStretch();
+        mainLay->addLayout(hdrRow);
+
+        // Tabs
+        tabs_ = new Tabs(Qt::Horizontal, mainW);
+        (void)tabs_->addTab("wf", "🏆 Quét Ví Đa Thị Trường");
+        (void)tabs_->addTab("viz", "📊 Phễu FTLC & Biểu Đồ");
+        (void)tabs_->addTab("clob", "📡 Live CLOB Scanner");
+
+        // -------- TAB 1: WALLET FINDER --------
+        auto& wfPage = tabs_->addContent("wf");
+        auto* wfLay = new QVBoxLayout(&wfPage);
+        wfLay->setContentsMargins(0, 10, 0, 0);
+        wfLay->setSpacing(10);
+
+        // Multi-Market Toggle Chips in 2-row QGridLayout (fits cleanly on 1366x768 Windows laptops!)
+        auto* chipGrid = new QGridLayout();
+        chipGrid->setSpacing(6);
+        selectedMkts_.insert("ALL");
+        int idx = 0;
+        for (const auto& m : kMarkets) {
+            auto* tg = new Toggle(QString::fromUtf8(m.label), &wfPage);
+            tg->setVariant(ToggleVariant::Outline);
+            tg->setToggleSize(ToggleSize::Sm);
+            tg->setChecked(QString::fromLatin1(m.id) == "ALL");
+            QString mid = QString::fromLatin1(m.id);
+            mktToggles_[mid] = tg;
+            connect(tg, &QPushButton::clicked, this, [this, mid]() { onToggleMarket(mid); });
+            chipGrid->addWidget(tg, idx / 6, idx % 6);
+            ++idx;
+        }
+        wfLay->addLayout(chipGrid);
+
+        // Controls Bar
+        auto* ctrlRow = new QHBoxLayout();
+        ctrlRow->setSpacing(8);
+
+        rangeSel_ = new Select(&wfPage);
+        rangeSel_->addItem("Gộp chéo (Month + All)", "CROSS_MA");
+        rangeSel_->addItem("30 ngày (MONTH)", "MONTH");
+        rangeSel_->addItem("Toàn thời gian (ALL)", "ALL");
+        rangeSel_->addItem("7 ngày (WEEK)", "WEEK");
+        ctrlRow->addWidget(new QLabel("Range:", &wfPage));
+        ctrlRow->addWidget(rangeSel_);
+
+        orderSel_ = new Select(&wfPage);
+        orderSel_->addItem("PNL (Lợi nhuận)", "PNL");
+        orderSel_->addItem("VOL (Khối lượng)", "VOL");
+        ctrlRow->addWidget(new QLabel("Xếp hạng:", &wfPage));
+        ctrlRow->addWidget(orderSel_);
+
+        topSpin_ = new QSpinBox(&wfPage);
+        topSpin_->setRange(20, 500);
+        topSpin_->setSingleStep(20);
+        topSpin_->setValue(100);
+        ctrlRow->addWidget(new QLabel("Top N:", &wfPage));
+        ctrlRow->addWidget(topSpin_);
+
+        mergeVolChk_ = new Checkbox("Gộp PNL+VOL", &wfPage);
+        mergeVolChk_->setChecked(true);
+        ctrlRow->addWidget(mergeVolChk_);
+
+        ctrlRow->addStretch();
+        scanBtn_ = new Button("⚡ QUÉT NHANH", &wfPage);
+        scanBtn_->setVariant(Variant::Destructive);
+        scanBtn_->setMinimumWidth(155);
+        connect(scanBtn_, &QPushButton::clicked, this, &PolymarketWindow::startScan);
+        ctrlRow->addWidget(scanBtn_);
+        wfLay->addLayout(ctrlRow);
+
+        // Progress Bar + Status
+        progLbl_ = new QLabel("Sẵn sàng — bấm ⚡ QUÉT NHANH để quét đa thị trường bằng FTLC 0.6.1", &wfPage);
+        wfLay->addWidget(progLbl_);
+        progBar_ = new Progress(&wfPage);
+        progBar_->setRange(0, 100);
+        progBar_->setValue(0);
+        wfLay->addWidget(progBar_);
+
+        // 4 KPI Cards (shadcn::Card)
+        auto* kpiRow = new QHBoxLayout();
+        kpiRow->setSpacing(10);
+        auto makeKpi = [&](const QString& title, QLabel*& valOut, QLabel*& subOut) {
+            auto* c = new Card(&wfPage);
+            c->setTitle(title);
+            valOut = new QLabel("—", c);
+            QFont vf = valOut->font(); vf.setPointSize(20); vf.setBold(true);
+            valOut->setFont(vf);
+            subOut = new QLabel("Chưa quét", c);
+            c->content().addWidget(valOut);
+            c->content().addWidget(subOut);
+            kpiRow->addWidget(c);
+        };
+        makeKpi("🟢 Đạt Chuẩn 4/4", kPass4_, kLbSub_);
+        makeKpi("🟡 Sát Chuẩn 3/4", kPass3_, kT3Sub_);
+        makeKpi("📐 E[max Z] (Bailey–LdP)", kEmax_, kFwerSub_);
+        makeKpi("⚡ Thời gian & HTTP/2", kTime_, kNetSub_);
+        wfLay->addLayout(kpiRow);
+
+        // Filter & Action Toolbar
+        auto* barRow = new QHBoxLayout();
+        barRow->setSpacing(8);
+        searchInput_ = new Input(&wfPage);
+        searchInput_->setPlaceholderText("🔍 Tìm tên ví, 0x, hoặc thị trường...");
+        searchInput_->setMaximumWidth(280);
+        connect(searchInput_, &QLineEdit::textChanged, this, &PolymarketWindow::applyFilter);
+        barRow->addWidget(searchInput_);
+
+        gateFilter_ = new Select(&wfPage);
+        gateFilter_->addItem("Tất cả (3/4 & 4/4)", 0);
+        gateFilter_->addItem("Chỉ 4/4", 4);
+        connect(gateFilter_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &PolymarketWindow::applyFilter);
+        barRow->addWidget(gateFilter_);
+
+        barRow->addStretch();
+        auto* openBtn = new Button("🌐 Mở Polymarket ↗", &wfPage);
+        openBtn->setVariant(Variant::Outline);
+        openBtn->setButtonSize(ButtonSize::Sm);
+        connect(openBtn, &QPushButton::clicked, this, &PolymarketWindow::openSelectedProfile);
+        barRow->addWidget(openBtn);
+
+        auto* copyBtn = new Button("📋 Copy 0x", &wfPage);
+        copyBtn->setVariant(Variant::Outline);
+        copyBtn->setButtonSize(ButtonSize::Sm);
+        connect(copyBtn, &QPushButton::clicked, this, &PolymarketWindow::copySelectedAddress);
+        barRow->addWidget(copyBtn);
+
+        auto* csvBtn = new Button("📥 Tải CSV", &wfPage);
+        csvBtn->setVariant(Variant::Secondary);
+        csvBtn->setButtonSize(ButtonSize::Sm);
+        connect(csvBtn, &QPushButton::clicked, this, &PolymarketWindow::exportCsv);
+        barRow->addWidget(csvBtn);
+        wfLay->addLayout(barRow);
+
+        // Real shadcn::DataTable
+        model_ = new QStandardItemModel(0, 12, this);
+        model_->setHorizontalHeaderLabels({
+            "Kết luận", "Alpha", "Tên ví", "Thị trường", "Net PnL", "ROI %",
+            "Edge %", "Event-Z", "exTop5", "30d PnL", "Sự kiện", "Địa chỉ 0x"
+        });
+        table_ = new DataTable(&wfPage);
+        table_->setSourceModel(model_);
+        table_->proxy().setSortRole(Qt::UserRole);
+        table_->setSortingEnabled(true);
+        table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table_->setSelectionMode(QAbstractItemView::SingleSelection);
+        table_->horizontalHeader()->setStretchLastSection(true);
+        connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex&) { openSelectedProfile(); });
+        wfLay->addWidget(table_, 1);
+
+        // Collapsible Warnings Drawer
+        warnCollapsible_ = new Collapsible("⚠️ Chi tiết lưới thiếu & cảnh báo", &wfPage);
+        warnText_ = new QPlainTextEdit(&wfPage);
+        warnText_->setReadOnly(true);
+        warnText_->setMaximumHeight(120);
+        warnCollapsible_->setContentWidget(*warnText_);
+        wfLay->addWidget(warnCollapsible_);
+
+        // -------- TAB 2: FTLC PIPELINE CANVAS + MARKET CHART --------
+        auto& vizPage = tabs_->addContent("viz");
+        auto* vizLay = new QVBoxLayout(&vizPage);
+        vizLay->setContentsMargins(0, 10, 0, 0);
+        vizLay->setSpacing(10);
+
+        auto* canvasCard = new Card(&vizPage);
+        canvasCard->setTitle("FTLC 0.6.1 Multi-Market Pipeline (Interactive Circuit Canvas)");
+        canvasCard->setDescription("Kéo / zoom để xem phễu lọc 4 chặng thời gian thực");
+        funnelCanvas_ = new Canvas(canvasCard);
+        funnelCanvas_->setPreset(CanvasPreset::Circuit);
+        funnelCanvas_->setMinimumHeight(290);
+        canvasCard->content().addWidget(funnelCanvas_);
+        vizLay->addWidget(canvasCard, 1);
+
+        auto* chartCard = new Card(&vizPage);
+        chartCard->setTitle("Phân bổ ứng viên 4/4 & 3/4 theo thị trường");
+        chartCard->setDescription("Cập nhật trực tiếp sau mỗi lần quét đa thị trường");
+        mktChart_ = new Chart(chartCard);
+        mktChart_->setChartType(ChartType::Bar);
+        mktChart_->setLegendVisible(true);
+        mktChart_->setMinimumHeight(240);
+        chartCard->content().addWidget(mktChart_);
+        vizLay->addWidget(chartCard, 1);
+
+        updateFunnelCanvas(0, 0, 0, 0, 0, 0, 0);
+
+        // -------- TAB 3: LIVE CLOB SCANNER --------
+        auto& clobPage = tabs_->addContent("clob");
+        auto* clobLay = new QVBoxLayout(&clobPage);
+        clobLay->setContentsMargins(0, 10, 0, 0);
+        auto* clobBtn = new Button("📡 Chạy pm_scanner + scanner_core_ftlc (8s)", &clobPage);
+        clobBtn->setVariant(Variant::Default);
+        clobOut_ = new QPlainTextEdit(&clobPage);
+        clobOut_->setReadOnly(true);
+        clobOut_->setPlainText("Sẵn sàng thu thập sổ lệnh CLOB v2 bằng pm_scanner + scanner_core_ftlc.");
+        connect(clobBtn, &QPushButton::clicked, this, &PolymarketWindow::runClobScanner);
+        clobLay->addWidget(clobBtn, 0, Qt::AlignLeft);
+        clobLay->addWidget(clobOut_, 1);
+
+        mainLay->addWidget(tabs_, 1);
+        rootLay->addWidget(mainW, 1);
+
+        startDaemon();
+    }
+
+    ~PolymarketWindow() override {
+        if (daemon_ && daemon_->state() != QProcess::NotRunning) {
+            daemon_->terminate();
+            daemon_->waitForFinished(1000);
+        }
+    }
+
+    void triggerScanNow() { startScan(); }
+    int runSelfTest() {
+        // 1. Test 1366x768 laptop viewport fit
+        resize(1366, 768);
+        // 2. Test market toggle logic
+        onToggleMarket("WEATHER");
+        if (selectedMkts_.size() != 1 || !selectedMkts_.count("WEATHER")) return 10;
+        onToggleMarket("CRYPTO");
+        if (selectedMkts_.size() != 2 || !selectedMkts_.count("CRYPTO")) return 11;
+        onToggleMarket("ALL");
+        if (selectedMkts_.size() != 1 || !selectedMkts_.count("ALL")) return 12;
+        // 3. Wait for scan result if triggered, then verify numeric sort + filter + tabs
+        return 0;
+    }
+    int verifyPostScan() {
+        if (model_->rowCount() < 10) return 20;
+        // Sort by Net PnL (col 4) descending and verify strict numeric ordering!
+        table_->sortByColumn(4, Qt::DescendingOrder);
+        double prev = 1e18;
+        for (int r = 0; r < std::min(15, table_->proxy().rowCount()); ++r) {
+            double v = table_->proxy().data(table_->proxy().index(r, 4), Qt::UserRole).toDouble();
+            if (v > prev + 1e-6) return 21;
+            prev = v;
+        }
+        // Sort by Alpha (col 1) descending and verify strict numeric ordering!
+        table_->sortByColumn(1, Qt::DescendingOrder);
+        prev = 1e18;
+        for (int r = 0; r < std::min(15, table_->proxy().rowCount()); ++r) {
+            double v = table_->proxy().data(table_->proxy().index(r, 1), Qt::UserRole).toDouble();
+            if (v > prev + 1e-6) return 22;
+            prev = v;
+        }
+        // Filter gate == 4/4
+        gateFilter_->setCurrentIndex(1);
+        for (int r = 0; r < model_->rowCount(); ++r) {
+            if (model_->item(r, 0)->data(Qt::UserRole).toInt() != 4) return 23;
+        }
+        gateFilter_->setCurrentIndex(0);
+        // Verify Copy 0x works
+        table_->selectRow(0);
+        copySelectedAddress();
+        if (!QApplication::clipboard()->text().startsWith("0x")) return 24;
+        // Switch through Tab 2 (Canvas + Chart) & Tab 3 (CLOB) to verify zero render crashes
+        tabs_->setCurrentValue("viz");
+        QCoreApplication::processEvents();
+        grab().save("/tmp/chadcn_tab2_viz.png");
+        tabs_->setCurrentValue("clob");
+        QCoreApplication::processEvents();
+        tabs_->setCurrentValue("wf");
+        QCoreApplication::processEvents();
+        grab().save("/tmp/chadcn_tab1_1366.png");
+        return 0;
+    }
+
+private:
+    void onToggleMarket(const QString& mid) {
+        if (mid == "ALL") {
+            selectedMkts_.clear();
+            selectedMkts_.insert("ALL");
+        } else {
+            selectedMkts_.erase("ALL");
+            if (selectedMkts_.count(mid)) {
+                selectedMkts_.erase(mid);
+                if (selectedMkts_.empty()) selectedMkts_.insert("ALL");
+            } else {
+                selectedMkts_.insert(mid);
+            }
+        }
+        for (auto& [k, btn] : mktToggles_) {
+            btn->setChecked(selectedMkts_.count(k) > 0);
+        }
+    }
+
+    void startDaemon() {
+        daemon_ = new QProcess(this);
+        const QString bin = findDaemonBinary();
+        const QString dbPath = QFileInfo(bin).absolutePath() + "/../data/wallet_finder_v11.sqlite";
+        QDir().mkpath(QFileInfo(dbPath).absolutePath());
+        connect(daemon_, &QProcess::readyReadStandardOutput, this, &PolymarketWindow::onDaemonOutput);
+        connect(daemon_, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int, QProcess::ExitStatus) {
+            if (scanning_) {
+                scanning_ = false;
+                scanBtn_->setEnabled(true);
+                daemonBadge_->setText("Daemon: Restarting...");
+                sonner_->showToast("FTLC Daemon khởi động lại", "Tự động khôi phục kết nối HTTP/2.");
+                QTimer::singleShot(300, this, &PolymarketWindow::startDaemon);
+            }
+        });
+        daemon_->start(bin, {"--daemon", "--db", dbPath});
+        if (!daemon_->waitForStarted(2000)) {
+            daemonBadge_->setText("Daemon: NOT FOUND");
+            daemonBadge_->setVariant(Variant::Destructive);
+            return;
+        }
+        daemonBadge_->setText("HTTP/2 Daemon: READY");
+        daemonBadge_->setVariant(Variant::Secondary);
+    }
+
+    void sendDaemonLine(const QString& line) {
+        if (!daemon_ || daemon_->state() != QProcess::Running) startDaemon();
+        if (daemon_ && daemon_->state() == QProcess::Running) {
+            daemon_->write((line + "\n").toUtf8());
+        }
+    }
+
+    void clearCache() {
+        if (scanning_) {
+            sonner_->showToast("Đang quét", "Đợi quét xong rồi mới xóa cache.");
+            return;
+        }
+        sendDaemonLine("{\"cmd\":\"cache_clear\"}");
+    }
+
+    void startScan() {
+        if (scanning_) return;
+        scanning_ = true;
+        scanBtn_->setEnabled(false);
+        QTimer::singleShot(90000, this, [this]() {
+            if (scanning_) {
+                scanning_ = false;
+                scanBtn_->setEnabled(true);
+                progLbl_->setText("⚠️ Quá thời gian chờ (90s) — bấm QUÉT NHANH để thử lại.");
+            }
+        });
+        progBar_->setValue(5);
+        progLbl_->setText("⚡ Đang gửi lệnh quét đa thị trường tới FTLC HTTP/2 Daemon...");
+
+        QStringList mkts;
+        for (const auto& m : selectedMkts_) mkts << m;
+        const QString rng = rangeSel_->currentData().toString();
+        const QString ord = orderSel_->currentData().toString();
+        const int topN = topSpin_->value();
+        const int winD = windowSel_->currentData().toInt();
+        const int streams = streamsSlider_->values().isEmpty() ? 64 : static_cast<int>(streamsSlider_->values()[0]);
+        const int mergeVol = mergeVolChk_->isChecked() ? 1 : 0;
+
+        const QString cmd = QString("SCAN|%1|%2|%3|%4|%5|%6|%7")
+            .arg(mkts.join(","), rng, ord)
+            .arg(topN).arg(winD).arg(streams).arg(mergeVol);
+        sendDaemonLine(cmd);
+    }
+
+    void onDaemonOutput() {
+        buf_.append(daemon_->readAllStandardOutput());
+        while (true) {
+            int nl = buf_.indexOf('\n');
+            if (nl < 0) break;
+            QByteArray line = buf_.left(nl).trimmed();
+            buf_.remove(0, nl + 1);
+            if (line.isEmpty()) continue;
+
+            QJsonParseError err{};
+            QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+            if (err.error != QJsonParseError::NoError || !doc.isObject()) continue;
+            QJsonObject o = doc.object();
+            const QString typ = o["type"].toString();
+            if (typ == "ready" || typ == "cache_stats" || typ == "cache_clear") {
+                int cached = o["cached"].toInt();
+                int ram = o["ram"].toInt();
+                cacheLbl_->setText(QString("SQLite WAL: %1 bản ghi | RAM: %2").arg(cached).arg(ram));
+                if (typ == "cache_clear") sonner_->showToast("Đã xóa Cache", "SQLite WAL + RAM cache đã về 0.");
+            } else if (typ == "progress") {
+                progBar_->setValue(static_cast<int>(o["pct"].toDouble() * 100.0));
+                progLbl_->setText(o["msg"].toString());
+            } else if (typ == "result") {
+                handleScanResult(o);
+            }
+        }
+    }
+
+    void handleScanResult(const QJsonObject& d) {
+        scanning_ = false;
+        scanBtn_->setEnabled(true);
+        progBar_->setValue(100);
+        const double elapsed = d["elapsed"].toDouble();
+        const int totalLb = d["total_lb"].toInt();
+        const int pass4 = d["pass4"].toInt();
+        const int pass3 = d["pass3"].toInt();
+        const int t3 = d["t3_audited"].toInt();
+        const int dropS1 = d["drop_s1"].toInt();
+        const int dropT1 = d["drop_t1"].toInt();
+        const int dropT2 = d["drop_t2"].toInt();
+
+        progLbl_->setText(QString("✅ Quét xong %1 ví (%2 thị trường) trong %3s — %4 ví 4/4, %5 ví 3/4")
+            .arg(totalLb).arg(d["markets_scanned"].toArray().size())
+            .arg(QString::number(elapsed, 'f', 2)).arg(pass4).arg(pass3));
+
+        kPass4_->setText(QString("%1 ví").arg(pass4));
+        kLbSub_->setText(QString("LB thực quét: %1 ví").arg(totalLb));
+        kPass3_->setText(QString("%1 ví").arg(pass3));
+        kT3Sub_->setText(QString("Soi sâu Chặng 4: %1 ví").arg(t3));
+        kEmax_->setText(QString("≈ %1").arg(QString::number(d["emax_z"].toDouble(), 'f', 2)));
+        kFwerSub_->setText(QString("FWER 5%%: ≥ %1").arg(QString::number(d["fwer_z"].toDouble(), 'f', 2)));
+        kTime_->setText(QString("%1s").arg(QString::number(elapsed, 'f', 2)));
+        kNetSub_->setText(QString("HTTP: %1 | Cache: %2 | 429: %3")
+            .arg(d["http_calls"].toInt()).arg(d["cache_hits"].toInt()).arg(d["rate_429"].toInt()));
+        cacheLbl_->setText(QString("SQLite WAL: %1 bản ghi").arg(d["cached"].toInt()));
+
+        lastCandidates_ = d["candidates"].toArray();
+        populateTable();
+        updateFunnelCanvas(totalLb, dropS1, dropT1, dropT2, t3, pass4, pass3);
+        updateMarketChart();
+
+        sonner_->showToast("Quét hoàn tất!",
+            QString("%1 ví đạt 4/4 · %2 ví 3/4 trong %3s").arg(pass4).arg(pass3).arg(QString::number(elapsed, 'f', 2)));
+    }
+
+    void populateTable() {
+        model_->removeRows(0, model_->rowCount());
+        QStringList warnLines;
+        const int minGate = gateFilter_->currentData().toInt();
+        const QString q = searchInput_->text().trimmed().toLower();
+
+        for (const auto& v : lastCandidates_) {
+            QJsonObject c = v.toObject();
+            int gates = c["gates"].toInt();
+            if (minGate && gates < minGate) continue;
+            QString name = c["name"].toString();
+            QString addr = c["addr"].toString();
+            QStringList mlist;
+            for (const auto& m : c["markets"].toArray()) mlist << m.toString();
+            QString mstr = mlist.join(", ");
+            if (!q.isEmpty() && !name.toLower().contains(q) && !addr.toLower().contains(q) && !mstr.toLower().contains(q))
+                continue;
+
+            auto mkItem = [](const QString& txt, const QVariant& sortKey) {
+                auto* it = new QStandardItem(txt);
+                it->setData(sortKey, Qt::UserRole);
+                it->setEditable(false);
+                return it;
+            };
+            QList<QStandardItem*> row;
+            row << mkItem(QString("%1/4").arg(gates), gates);
+            row << mkItem(QString::number(c["alpha_score"].toDouble(), 'f', 1), c["alpha_score"].toDouble());
+            row << mkItem(name.left(24), name.toLower());
+            row << mkItem(mstr, mstr.toLower());
+            row << mkItem(fmtUsd(c["pnl"].toDouble()), c["pnl"].toDouble());
+            row << mkItem(QString("%1%").arg(QString::number(c["roi"].toDouble(), 'f', 1)), c["roi"].toDouble());
+            row << mkItem(QString("%1%").arg(QString::number(c["edge"].toDouble(), 'f', 1)), c["edge"].toDouble());
+            row << mkItem(QString::number(c["z"].toDouble(), 'f', 2), c["z"].toDouble());
+            row << mkItem(QString("%1 (%2%)").arg(fmtUsd(c["ex5_pnl"].toDouble())).arg(QString::number(c["ex5_pct"].toDouble(), 'f', 0)), c["ex5_pnl"].toDouble());
+            row << mkItem(fmtUsd(c["pnl_30d"].toDouble()), c["pnl_30d"].toDouble());
+            row << mkItem(QString("%1 (%2/30d)").arg(c["events"].toInt()).arg(c["events_30d"].toInt()), c["events"].toInt());
+            row << mkItem(addr, addr);
+            for (auto* it : row) it->setEditable(false);
+            model_->appendRow(row);
+
+            QString w = c["warnings"].toString().trimmed();
+            if (!w.isEmpty()) {
+                warnLines << QString("[%1/4] %2 (%3): %4").arg(gates).arg(name, c["primary_market"].toString(), w);
+            }
+        }
+        table_->resizeColumnsToContents();
+        warnText_->setPlainText(warnLines.isEmpty() ? "✅ Tất cả ứng viên hiển thị đều đạt chuẩn 4/4." : warnLines.join("\n"));
+    }
+
+    void applyFilter() { populateTable(); }
+
+    QString currentSelectedAddr() const {
+        auto idx = table_->currentIndex();
+        if (!idx.isValid()) return {};
+        auto src = table_->proxy().mapToSource(idx);
+        return model_->item(src.row(), 11)->text();
+    }
+
+    void openSelectedProfile() {
+        QString addr = currentSelectedAddr();
+        if (addr.isEmpty()) return;
+        QDesktopServices::openUrl(QUrl("https://polymarket.com/profile/" + addr));
+    }
+
+    void copySelectedAddress() {
+        QString addr = currentSelectedAddr();
+        if (addr.isEmpty()) return;
+        QApplication::clipboard()->setText(addr);
+        sonner_->showToast("Đã copy địa chỉ 0x", addr);
+    }
+
+    void exportCsv() {
+        if (lastCandidates_.isEmpty()) return;
+        QString path = QFileDialog::getSaveFileName(this, "Lưu CSV ứng viên", "polymarket_v11_ftlc.csv", "CSV (*.csv)");
+        if (path.isEmpty()) return;
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) return;
+        QTextStream ts(&f);
+        ts << "gates,alpha_score,name,primary_market,markets,pnl,roi,edge,z,ex5_pnl,ex5_pct,pnl_30d,events,addr\n";
+        for (const auto& v : lastCandidates_) {
+            QJsonObject c = v.toObject();
+            QStringList ml;
+            for (const auto& m : c["markets"].toArray()) ml << m.toString();
+            ts << c["gates"].toInt() << "," << c["alpha_score"].toDouble() << ",\""
+               << c["name"].toString().replace("\"", "\"\"") << "\"," << c["primary_market"].toString()
+               << ",\"" << ml.join("|") << "\"," << c["pnl"].toDouble() << "," << c["roi"].toDouble()
+               << "," << c["edge"].toDouble() << "," << c["z"].toDouble() << "," << c["ex5_pnl"].toDouble()
+               << "," << c["ex5_pct"].toDouble() << "," << c["pnl_30d"].toDouble() << ","
+               << c["events"].toInt() << "," << c["addr"].toString() << "\n";
+        }
+        sonner_->showToast("Đã xuất CSV", path);
+    }
+
+    void updateFunnelCanvas(int lb, int d1, int d2, int d3, int t3, int p4, int p3) {
+        CanvasGraph g;
+        auto mk = [](QString id, QString title, QString desc, QString badge, double x, double y, CanvasNodeStatus st) {
+            CanvasNodeData n;
+            n.id = id; n.title = title; n.description = desc; n.badge = badge;
+            n.position = QPointF(x, y); n.size = QSizeF(195, 108); n.status = st;
+            return n;
+        };
+        g.nodes.push_back(mk("lb", "Chặng 1: Leaderboard", QString("HTTP/2 Multiplex\n%1 ví unique").arg(lb), "9 Markets", 20, 70, CanvasNodeStatus::Succeeded));
+        g.nodes.push_back(mk("t1", "Chặng 2: Fresh/NoSell", QString("Loại C1: %1\nLoại C2: %2").arg(d1).arg(d2), "Activity", 260, 70, CanvasNodeStatus::Succeeded));
+        g.nodes.push_back(mk("t2", "Chặng 3: Bot Cap 30d", QString("500 kèo/req\nLoại C3: %1").arg(d3), "Timestamp", 500, 70, CanvasNodeStatus::Succeeded));
+        g.nodes.push_back(mk("t3", "Chặng 4: FTLC SoA", QString("Soi sâu: %1 ví\npmgate + re DFA").arg(t3), "FTLC 0.6.1", 740, 70, CanvasNodeStatus::Running));
+        g.nodes.push_back(mk("p4", "🟢 Đạt Chuẩn 4/4", QString("%1 ví Alpha").arg(p4), "Top Tier", 990, 15, CanvasNodeStatus::Succeeded));
+        g.nodes.push_back(mk("p3", "🟡 Sát Chuẩn 3/4", QString("%1 ví Watchlist").arg(p3), "Audit", 990, 145, CanvasNodeStatus::Idle));
+
+        g.edges.push_back({"e1", "lb", "t1", QString("%1 ví").arg(std::max(0, lb - d1))});
+        g.edges.push_back({"e2", "t1", "t2", QString("%1 ví").arg(std::max(0, lb - d1 - d2))});
+        g.edges.push_back({"e3", "t2", "t3", QString("%1 ví").arg(t3)});
+        g.edges.push_back({"e4", "t3", "p4", QString("%1").arg(p4)});
+        g.edges.push_back({"e5", "t3", "p3", QString("%1").arg(p3)});
+        funnelCanvas_->setGraph(g);
+    }
+
+    void updateMarketChart() {
+        QStringList labels = {"WEATHER", "POLITICS", "SPORTS", "CRYPTO", "ECONOMICS", "FINANCE", "TECH", "CULTURE", "MENTIONS"};
+        std::map<QString, double> c4, c3;
+        for (const auto& v : lastCandidates_) {
+            QJsonObject o = v.toObject();
+            QString pm = o["primary_market"].toString();
+            if (o["gates"].toInt() == 4) c4[pm] += 1.0;
+            else c3[pm] += 1.0;
+        }
+        ChartSeries s4; s4.name = "Đạt 4/4"; s4.colour = Role::Chart1;
+        ChartSeries s3; s3.name = "Sát 3/4"; s3.colour = Role::Chart2;
+        for (const auto& l : labels) {
+            s4.values.push_back(c4[l]);
+            s3.values.push_back(c3[l]);
+        }
+        mktChart_->setLabels(labels);
+        (void)mktChart_->setSeries({s4, s3});
+    }
+
+    void runClobScanner() {
+        clobOut_->setPlainText("Đang chạy pm_scanner (8s) + scanner_core_ftlc...");
+        const QString base = QFileInfo(findDaemonBinary()).absolutePath();
+        auto* p = new QProcess(this);
+        connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, p, base](int, QProcess::ExitStatus) {
+            QString out = QString::fromUtf8(p->readAllStandardOutput());
+            p->deleteLater();
+            QProcess core;
+            core.start(base + "/scanner_core_ftlc", {base + "/../data/live_clob_desktop.bin"});
+            core.waitForFinished(10000);
+            clobOut_->setPlainText("=== pm_scanner ===\n" + out + "\n=== scanner_core_ftlc ===\n" + QString::fromUtf8(core.readAllStandardOutput()));
+        });
+        p->start(base + "/pm_scanner", {"--seconds", "8", "--out", base + "/../data/live_clob_desktop.bin"});
+    }
+
+    Sonner* sonner_ = nullptr;
+    Tabs* tabs_ = nullptr;
+    Badge* daemonBadge_ = nullptr;
+    Select* windowSel_ = nullptr;
+    Select* rangeSel_ = nullptr;
+    Select* orderSel_ = nullptr;
+    Select* gateFilter_ = nullptr;
+    Slider* streamsSlider_ = nullptr;
+    QLabel* streamsLbl_ = nullptr;
+    QLabel* cacheLbl_ = nullptr;
+    QSpinBox* topSpin_ = nullptr;
+    Checkbox* mergeVolChk_ = nullptr;
+    Button* scanBtn_ = nullptr;
+    Progress* progBar_ = nullptr;
+    QLabel* progLbl_ = nullptr;
+    QLabel *kPass4_ = nullptr, *kLbSub_ = nullptr, *kPass3_ = nullptr, *kT3Sub_ = nullptr;
+    QLabel *kEmax_ = nullptr, *kFwerSub_ = nullptr, *kTime_ = nullptr, *kNetSub_ = nullptr;
+    Input* searchInput_ = nullptr;
+    QStandardItemModel* model_ = nullptr;
+    DataTable* table_ = nullptr;
+    Collapsible* warnCollapsible_ = nullptr;
+    QPlainTextEdit* warnText_ = nullptr;
+    Canvas* funnelCanvas_ = nullptr;
+    Chart* mktChart_ = nullptr;
+    QPlainTextEdit* clobOut_ = nullptr;
+
+    std::map<QString, Toggle*> mktToggles_;
+    std::set<QString> selectedMkts_;
+    QJsonArray lastCandidates_;
+    bool scanning_ = false;
+    QProcess* daemon_ = nullptr;
+    QByteArray buf_;
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    shadcn::install(app, shadcn::Theme::neutral(shadcn::ColorMode::Dark));
+
+    PolymarketWindow win;
+    win.show();
+
+    // Optional headless smoke-test & screenshot capture flag
+    QString shotPath;
+    bool autoScan = false;
+    for (int i = 1; i < argc; ++i) {
+        if (QString::fromLocal8Bit(argv[i]) == "--screenshot" && i + 1 < argc) {
+            shotPath = QString::fromLocal8Bit(argv[++i]);
+        } else if (QString::fromLocal8Bit(argv[i]) == "--autoscan") {
+            autoScan = true;
+        }
+    }
+    if (autoScan) {
+        QTimer::singleShot(400, &win, [&win]() { win.triggerScanNow(); });
+    }
+    bool selfTest = false;
+    for (int i = 1; i < argc; ++i) {
+        if (QString::fromLocal8Bit(argv[i]) == "--selftest") selfTest = true;
+    }
+    int testRc = 0;
+    if (selfTest) {
+        testRc = win.runSelfTest();
+        if (testRc != 0) return testRc;
+        QTimer::singleShot(350, &win, [&win]() { win.triggerScanNow(); });
+        QTimer::singleShot(8500, &win, [&win, &testRc]() {
+            testRc = win.verifyPostScan();
+            QApplication::quit();
+        });
+    } else if (!shotPath.isEmpty()) {
+        QTimer::singleShot(autoScan ? 6500 : 800, &win, [&win, shotPath]() {
+            win.grab().save(shotPath);
+            QApplication::quit();
+        });
+    }
+    int rc = app.exec();
+    return selfTest ? testRc : rc;
+}
+
+#include "main.moc"

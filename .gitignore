@@ -1,0 +1,9 @@
+build/
+data/
+third_party/
+*.o
+*.bin
+*.tmp
+
+desktop/build/
+data/

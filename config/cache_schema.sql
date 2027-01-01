@@ -1,0 +1,14 @@
+CREATE TABLE IF NOT EXISTS wallet_cache_v11 (
+    k TEXT PRIMARY KEY NOT NULL,
+    ts INTEGER NOT NULL,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scan_runs_v11 (
+    run_id INTEGER PRIMARY KEY NOT NULL,
+    ts INTEGER NOT NULL,
+    markets TEXT NOT NULL,
+    elapsed_ms INTEGER NOT NULL,
+    total_lb INTEGER NOT NULL,
+    t3_audited INTEGER NOT NULL,
+    candidates INTEGER NOT NULL
+);

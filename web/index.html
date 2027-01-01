@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="vi" class="dark">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Polymarket Pro Wallet Finder v11 — FTLC Turbo Multi-Market</title>
+<style>
+:root{
+  --bg:#09090b;--panel:#111114;--card:#18181b;--border:#27272a;--muted:#a1a1aa;--text:#fafafa;
+  --red:#ef4444;--red-h:#dc2626;--green:#22c55e;--amber:#f59e0b;--blue:#3b82f6;--purple:#a855f7;--cyan:#06b6d4;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;display:flex;min-height:100vh}
+aside{width:270px;flex-shrink:0;background:var(--panel);border-right:1px solid var(--border);padding:16px;display:flex;flex-direction:column;gap:14px}
+main{flex:1;padding:20px 24px;overflow-x:hidden;max-width:1680px}
+h1{margin:0;font-size:22px;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill{font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px;background:#1e1b4b;color:#a5b4fc;border:1px solid #312e81}
+.pill-green{background:#052e16;color:#86efac;border-color:#166534}
+.tabs{display:flex;gap:6px;margin:14px 0 12px;border-bottom:1px solid var(--border);padding-bottom:8px}
+.tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:600}
+.tab.active{background:var(--card);color:var(--text);border-color:var(--border)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.chip{background:var(--card);color:var(--muted);border:1px solid var(--border);padding:5px 10px;border-radius:999px;cursor:pointer;font-size:12px;font-weight:600;transition:.12s}
+.chip:hover{border-color:#52525b;color:var(--text)}
+.chip.on{background:#1d4ed8;color:#fff;border-color:#3b82f6}
+.chip.all-btn.on{background:linear-gradient(90deg,#dc2626,#ea580c);border-color:#f97316;color:#fff}
+.controls{display:grid;grid-template-columns:1.2fr 1fr 0.8fr 0.9fr 1.1fr;gap:10px;align-items:end;margin-bottom:12px}
+label{display:block;font-size:11px;color:var(--muted);margin-bottom:4px;font-weight:600}
+select,input[type=number],input[type=text]{width:100%;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 9px;font-size:13px}
+.btn-scan{background:var(--red);color:#fff;border:none;border-radius:7px;padding:9px 14px;font-weight:700;cursor:pointer;font-size:13px;width:100%}
+.btn-scan:hover{background:var(--red-h)}
+.btn-scan:disabled{opacity:.55;cursor:wait}
+.btn-sm{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;font-weight:600}
+.btn-sm:hover{border-color:#52525b}
+.prog-wrap{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px;display:none}
+.prog-bar{height:6px;background:#27272a;border-radius:999px;overflow:hidden;margin-top:6px}
+.prog-fill{height:100%;background:linear-gradient(90deg,#ef4444,#f59e0b,#22c55e);width:0%;transition:width .18s}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px 14px}
+.kpi .lbl{font-size:11px;color:var(--muted);font-weight:600}
+.kpi .val{font-size:24px;font-weight:700;margin:4px 0 2px}
+.kpi .sub{font-size:11px;color:var(--muted)}
+.bar-row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:10px 0;flex-wrap:wrap}
+.table-wrap{background:var(--card);border:1px solid var(--border);border-radius:8px;overflow:auto;max-height:560px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{position:sticky;top:0;background:#141418;color:var(--muted);text-align:left;padding:9px 10px;border-bottom:1px solid var(--border);font-weight:600;white-space:nowrap}
+td{padding:8px 10px;border-bottom:1px solid #1f1f23;white-space:nowrap}
+tr:hover td{background:#1f1f26}
+.badge{display:inline-block;padding:2px 6px;border-radius:5px;font-size:11px;font-weight:700}
+.b4{background:#052e16;color:#4ade80;border:1px solid #166534}
+.b3{background:#451a03;color:#fbbf24;border:1px solid #92400e}
+.bmkt{background:#172554;color:#93c5fd;border:1px solid #1e40af;margin-right:3px;font-size:10px;padding:1px 5px}
+.balpha{background:#2e1065;color:#d8b4fe;border:1px solid #6b21a8}
+.pos{color:var(--green);font-weight:600}
+.neg{color:var(--red);font-weight:600}
+details{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-top:10px}
+summary{cursor:pointer;font-weight:600;color:var(--text)}
+.sb-card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:11.5px;color:var(--muted)}
+.sb-card b{color:var(--text)}
+a{color:#60a5fa;text-decoration:none}
+a:hover{text-decoration:underline}
+pre{background:#0c0c0f;border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;font-size:12px;color:#d4d4d8}
+</style>
+</head>
+<body>
+<aside>
+  <div style="font-size:15px;font-weight:700">⚡ Finder v11 FTLC Turbo</div>
+  <div>
+    <label>Cửa sổ dữ liệu (ngày)</label>
+    <select id="windowDays">
+      <option value="90">90 ngày gần nhất</option>
+      <option value="180" selected>180 ngày gần nhất</option>
+      <option value="365">365 ngày gần nhất</option>
+    </select>
+  </div>
+  <div>
+    <label>Luồng HTTP/2 Multiplex: <span id="streamsVal">64</span></label>
+    <input type="range" id="streams" min="16" max="128" step="8" value="64" style="width:100%" oninput="document.getElementById('streamsVal').textContent=this.value"/>
+  </div>
+  <div class="sb-card">
+    <b>FTLC 0.6.1 Plugin Core:</b><br/>
+    • <code>soa</code>: Vector hóa SoA<br/>
+    • <code>pmgate</code>: 10 thị trường + Alpha Score<br/>
+    • <code>re</code>: DFA Regex gom kèo &amp; tag<br/>
+    • <code>sql</code> + <code>toml</code> + <code>layout</code><br/>
+    • <b>HTTP/2 Multiplex + AIMD 0×429</b>
+  </div>
+  <div class="sb-card">
+    <b>Bộ lọc 4 Lưới (tự động theo từng thị trường):</b><br/>
+    • Chặng 1: Lãi tổng &amp; P/V theo thị trường<br/>
+    • Chặng 2: BUY gần đây &amp; No-Sell<br/>
+    • Chặng 3: Lọc Bot 30d + lấy 500 kèo/request<br/>
+    • Chặng 4: 4 Lưới + Event-Z + Alpha Score (0–100)
+  </div>
+  <div class="sb-card">
+    <div>🗄️ Cache: <b id="cacheCount">...</b> (RAM: <b id="ramCount">...</b>)</div>
+    <button class="btn-sm" style="margin-top:8px;width:100%" onclick="clearCache()">🗑️ Xóa SQLite + RAM Cache</button>
+  </div>
+</aside>
+
+<main>
+  <h1>
+    ⚡ Polymarket Pro Wallet Finder v11
+    <span class="pill">FTLC 0.6.1 • 6 Plugins</span>
+    <span class="pill pill-green" id="engineBadge">HTTP/2 Daemon Ready</span>
+  </h1>
+
+  <div class="tabs">
+    <button class="tab active" onclick="switchTab('wf',this)">🏆 Quét Ví Đa Thị Trường</button>
+    <button class="tab" onclick="switchTab('clob',this)">📡 Live CLOB Orderbook Scanner</button>
+  </div>
+
+  <section id="tab-wf">
+    <label>Chọn thị trường quét đồng thời (1 click quét TẤT CẢ 9 thị trường):</label>
+    <div class="chips" id="mktChips"></div>
+
+    <div class="controls">
+      <div>
+        <label>Range (Kỳ xếp hạng)</label>
+        <select id="range">
+          <option value="CROSS_MA" selected>Gộp chéo (Month + All)</option>
+          <option value="MONTH">30 ngày (MONTH)</option>
+          <option value="ALL">Toàn thời gian (ALL)</option>
+          <option value="WEEK">7 ngày (WEEK)</option>
+        </select>
+      </div>
+      <div>
+        <label>Xếp hạng</label>
+        <select id="order">
+          <option value="PNL" selected>PNL (Lợi nhuận)</option>
+          <option value="VOL">VOL (Khối lượng)</option>
+        </select>
+      </div>
+      <div>
+        <label>Top N / thị trường</label>
+        <input type="number" id="topN" value="100" min="20" max="500" step="20"/>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;padding-bottom:7px">
+        <input type="checkbox" id="mergeVol" checked/>
+        <label for="mergeVol" style="margin:0;cursor:pointer">Gộp PNL+VOL</label>
+      </div>
+      <div>
+        <button class="btn-scan" id="btnScan" onclick="startScan()">⚡ QUÉT NHANH</button>
+      </div>
+    </div>
+
+    <div class="prog-wrap" id="progWrap">
+      <div id="progMsg" style="font-weight:600">Đang khởi tạo...</div>
+      <div class="prog-bar"><div class="prog-fill" id="progFill"></div></div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><div class="lbl">🟢 Đạt Chuẩn 4/4</div><div class="val" id="kPass4">—</div><div class="sub" id="kLb">Chưa quét</div></div>
+      <div class="kpi"><div class="lbl">🟡 Sát Chuẩn 3/4</div><div class="val" id="kPass3">—</div><div class="sub" id="kT3">Soi sâu: —</div></div>
+      <div class="kpi"><div class="lbl">📐 E[max Z] (Bailey–LdP)</div><div class="val" id="kEmax">—</div><div class="sub" id="kFwer">FWER 5%: —</div></div>
+      <div class="kpi"><div class="lbl">⚡ Thời gian</div><div class="val" id="kTime">—</div><div class="sub" id="kNet">HTTP: — | 429: 0</div></div>
+    </div>
+
+    <div id="funnelLine" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
+
+    <div class="bar-row">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="text" id="searchBox" placeholder="🔍 Tìm tên ví, 0x, hoặc thị trường..." style="width:240px" oninput="renderTable()"/>
+        <select id="filterMkt" style="width:150px" onchange="renderTable()">
+          <option value="">Tất cả thị trường</option>
+        </select>
+        <select id="filterGate" style="width:130px" onchange="renderTable()">
+          <option value="0">Tất cả (3/4 &amp; 4/4)</option>
+          <option value="4">Chỉ 4/4</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn-sm" onclick="exportCsv()">📥 Tải CSV</button>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Kết luận</th>
+            <th>Alpha</th>
+            <th>Tên ví</th>
+            <th>Thị trường</th>
+            <th>Net PnL (ROI)</th>
+            <th>Edge | Z (Δ)</th>
+            <th>exTop5 (% lãi)</th>
+            <th>30d gần nhất</th>
+            <th>Độ đều</th>
+            <th>Sự kiện (30d)</th>
+            <th>No-Sell / Redeem</th>
+            <th>Thao tác</th>
+          </tr>
+        </thead>
+        <tbody id="candBody">
+          <tr><td colspan="12" style="text-align:center;color:var(--muted);padding:24px">Bấm <b>⚡ QUÉT NHANH</b> để quét ví Polymarket bằng động cơ FTLC 0.6.1</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <details id="warnDetails">
+      <summary>⚠️ Chi tiết lưới thiếu &amp; cảnh báo (<span id="warnCnt">0</span> ví)</summary>
+      <div class="table-wrap" style="margin-top:8px;max-height:260px">
+        <table>
+          <thead><tr><th>Tên ví</th><th>Thị trường</th><th>Kết luận</th><th>Core 20-80</th><th>Hedge %</th><th>OPEN PnL</th><th>Địa chỉ 0x</th><th>Lưới thiếu</th></tr></thead>
+          <tbody id="warnBody"></tbody>
+        </table>
+      </div>
+    </details>
+
+    <details id="rejDetails">
+      <summary>🚫 Chi tiết ví bị loại (<span id="rejCnt">0</span> ví — hiển thị tối đa 250)</summary>
+      <div class="table-wrap" style="margin-top:8px;max-height:260px">
+        <table>
+          <thead><tr><th>Tên ví</th><th>Thị trường</th><th>LB PnL</th><th>Z</th><th>Lý do loại</th><th>0x</th></tr></thead>
+          <tbody id="rejBody"></tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+
+  <section id="tab-clob" style="display:none">
+    <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
+      <label style="margin:0">Thời gian thu thập (giây):</label>
+      <input type="number" id="clobSec" value="8" min="3" max="30" style="width:90px"/>
+      <button class="btn-scan" style="width:auto" onclick="runClob()">📡 Chạy CLOB Scanner (FTLC)</button>
+    </div>
+    <pre id="clobOut">Chưa chạy CLOB Scanner.</pre>
+  </section>
+</main>
+
+<script>
+const ALL_MKTS = [
+  {id:"ALL", label:"🔥 TẤT CẢ 9 THỊ TRƯỜNG", isAll:true},
+  {id:"WEATHER", label:"🌦️ Weather"},
+  {id:"POLITICS", label:"🏛️ Politics"},
+  {id:"SPORTS", label:"⚽ Sports"},
+  {id:"CRYPTO", label:"₿ Crypto"},
+  {id:"ECONOMICS", label:"📊 Economics"},
+  {id:"FINANCE", label:"💹 Finance"},
+  {id:"TECH", label:"🤖 Tech"},
+  {id:"CULTURE", label:"🎬 Culture"},
+  {id:"MENTIONS", label:"🗣️ Mentions"},
+  {id:"OVERALL", label:"🌐 Overall"}
+];
+let selectedMkts = new Set(["ALL"]);
+let lastData = null;
+
+function renderChips(){
+  const el = document.getElementById("mktChips");
+  el.innerHTML = "";
+  ALL_MKTS.forEach(m => {
+    const b = document.createElement("button");
+    b.className = "chip" + (m.isAll ? " all-btn" : "") + (selectedMkts.has(m.id) ? " on" : "");
+    b.textContent = m.label;
+    b.onclick = () => {
+      if (m.isAll) { selectedMkts = new Set(["ALL"]); }
+      else {
+        selectedMkts.delete("ALL");
+        if (selectedMkts.has(m.id)) { selectedMkts.delete(m.id); if (selectedMkts.size===0) selectedMkts.add("ALL"); }
+        else selectedMkts.add(m.id);
+      }
+      renderChips();
+    };
+    el.appendChild(b);
+  });
+}
+renderChips();
+
+function switchTab(id, btn){
+  document.querySelectorAll(".tab").forEach(t=>t.classList.remove("active"));
+  btn.classList.add("active");
+  document.getElementById("tab-wf").style.display = id==="wf"?"block":"none";
+  document.getElementById("tab-clob").style.display = id==="clob"?"block":"none";
+}
+
+async function refreshCache(){
+  try {
+    const r = await (await fetch("/api/cache/stats")).json();
+    document.getElementById("cacheCount").textContent = (r.cached ?? 0) + " bản ghi";
+    document.getElementById("ramCount").textContent = r.ram ?? 0;
+  } catch {}
+}
+refreshCache();
+
+async function clearCache(){
+  await fetch("/api/cache/clear", {method:"POST"});
+  refreshCache();
+}
+
+function fmtUsd(v){
+  const s = v < 0 ? "-" : "+";
+  const a = Math.abs(v);
+  if (a >= 1e6) return s + "$" + (a/1e6).toFixed(2) + "M";
+  if (a >= 1e3) return s + "$" + (a/1e3).toFixed(1) + "k";
+  return s + "$" + a.toFixed(0);
+}
+
+function startScan(){
+  const btn = document.getElementById("btnScan");
+  btn.disabled = true;
+  document.getElementById("progWrap").style.display = "block";
+  document.getElementById("progFill").style.width = "5%";
+  document.getElementById("progMsg").textContent = "⚡ Đang kết nối FTLC HTTP/2 Daemon...";
+
+  const params = new URLSearchParams({
+    markets: Array.from(selectedMkts).join(","),
+    range: document.getElementById("range").value,
+    order: document.getElementById("order").value,
+    top: document.getElementById("topN").value,
+    window: document.getElementById("windowDays").value,
+    streams: document.getElementById("streams").value,
+    merge_vol: document.getElementById("mergeVol").checked ? "1" : "0"
+  });
+  const es = new EventSource("/api/scan?" + params.toString());
+  es.onmessage = ev => {
+    const d = JSON.parse(ev.data);
+    if (d.type === "progress") {
+      document.getElementById("progFill").style.width = Math.round(d.pct * 100) + "%";
+      document.getElementById("progMsg").textContent = d.msg;
+    } else if (d.type === "result") {
+      es.close();
+      btn.disabled = false;
+      document.getElementById("progFill").style.width = "100%";
+      document.getElementById("progMsg").textContent = `✅ Quét xong ${d.total_lb} ví (${d.markets_scanned.length} thị trường) trong ${d.elapsed.toFixed(2)}s`;
+      lastData = d;
+      renderResult(d);
+      refreshCache();
+    }
+  };
+  es.onerror = () => { es.close(); btn.disabled = false; };
+}
+
+function renderResult(d){
+  document.getElementById("kPass4").textContent = d.pass4 + " ví";
+  document.getElementById("kLb").textContent = `LB thực quét: ${d.total_lb} ví (${d.markets_scanned.length} thị trường)`;
+  document.getElementById("kPass3").textContent = d.pass3 + " ví";
+  document.getElementById("kT3").textContent = `Soi sâu Chặng 4: ${d.t3_audited} ví`;
+  document.getElementById("kEmax").textContent = "≈ " + d.emax_z.toFixed(2);
+  document.getElementById("kFwer").textContent = `FWER 5%: ≥ ${d.fwer_z.toFixed(2)}`;
+  document.getElementById("kTime").textContent = d.elapsed.toFixed(2) + "s";
+  document.getElementById("kNet").textContent = `HTTP: ${d.http_calls} | Cache hit: ${d.cache_hits} | 429: ${d.rate_429}`;
+  document.getElementById("funnelLine").textContent =
+    `Phễu lọc: LB ${d.total_lb} → Loại C1: ${d.drop_s1} → Loại C2: ${d.drop_t1} → Loại C3: ${d.drop_t2} → Kiểm toán C4: ${d.t3_audited} → Ứng viên: ${d.candidates.length} ví`;
+
+  const fm = document.getElementById("filterMkt");
+  const cur = fm.value;
+  const mset = new Set();
+  d.candidates.forEach(c => (c.markets||[]).forEach(m => mset.add(m)));
+  fm.innerHTML = '<option value="">Tất cả thị trường</option>' +
+    Array.from(mset).sort().map(m => `<option value="${m}">${m}</option>`).join("");
+  fm.value = cur;
+  renderTable();
+}
+
+function renderTable(){
+  if (!lastData) return;
+  const q = document.getElementById("searchBox").value.trim().toLowerCase();
+  const fm = document.getElementById("filterMkt").value;
+  const fg = parseInt(document.getElementById("filterGate").value || "0", 10);
+  const rows = lastData.candidates.filter(c => {
+    if (fg && c.gates < fg) return false;
+    if (fm && !(c.markets||[]).includes(fm)) return false;
+    if (q && !(c.name.toLowerCase().includes(q) || c.addr.includes(q) || (c.markets||[]).join(" ").toLowerCase().includes(q))) return false;
+    return true;
+  });
+
+  const tb = document.getElementById("candBody");
+  tb.innerHTML = rows.length ? rows.map(c => {
+    const mTags = (c.markets||[c.primary_market]).slice(0,3).map(m=>`<span class="badge bmkt">${m}</span>`).join("") +
+      ((c.markets||[]).length > 3 ? `<span class="badge bmkt">+${c.markets.length-3}</span>` : "");
+    return `<tr>
+      <td><span class="badge ${c.gates===4?'b4':'b3'}">${c.gates}/4</span></td>
+      <td><span class="badge balpha">${c.alpha_score.toFixed(1)}</span></td>
+      <td style="font-weight:600">${c.name.slice(0,24)}</td>
+      <td>${mTags}</td>
+      <td class="${c.pnl>=0?'pos':'neg'}">${fmtUsd(c.pnl)} (${c.roi>=0?'+':''}${c.roi.toFixed(1)}%)</td>
+      <td>${c.edge>=0?'+':''}${c.edge.toFixed(1)}% | Z:${c.z.toFixed(2)} (Δ${c.z_delta>=0?'+':''}${c.z_delta.toFixed(2)})</td>
+      <td>${fmtUsd(c.ex5_pnl)} (${c.ex5_pct.toFixed(0)}%)</td>
+      <td class="${c.pnl_30d>=0?'pos':'neg'}">${fmtUsd(c.pnl_30d)} (${c.roi_30d.toFixed(1)}%)</td>
+      <td>${c.streak}</td>
+      <td>${c.events} (${c.events_30d}/30d)</td>
+      <td>${c.no_sell.toFixed(0)}% / ${c.redeem.toFixed(0)}%</td>
+      <td>
+        <a href="https://polymarket.com/profile/${c.addr}" target="_blank">Mở ↗</a> ·
+        <a href="#" onclick="navigator.clipboard.writeText('${c.addr}');this.textContent='Copied!';setTimeout(()=>this.textContent='Copy 0x',900);return false">Copy 0x</a>
+      </td>
+    </tr>`;
+  }).join("") : '<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:20px">Không có ví khớp bộ lọc.</td></tr>';
+
+  document.getElementById("warnCnt").textContent = rows.length;
+  document.getElementById("warnBody").innerHTML = rows.map(c => `<tr>
+    <td>${c.name.slice(0,22)}</td><td>${c.primary_market}</td><td>${c.gates}/4</td>
+    <td>${c.core_pct.toFixed(0)}%</td><td>${c.hedge_pct.toFixed(0)}%</td>
+    <td class="${c.open_pnl>=0?'pos':'neg'}">${fmtUsd(c.open_pnl)}</td>
+    <td style="font-family:monospace">${c.addr}</td><td>${c.warnings||'✅ Đủ 4/4'}</td>
+  </tr>`).join("");
+
+  document.getElementById("rejCnt").textContent = lastData.rejected_count;
+  document.getElementById("rejBody").innerHTML = (lastData.rejected||[]).map(r => `<tr>
+    <td>${r.name.slice(0,22)}</td><td>${r.primary_market}</td><td>${fmtUsd(r.lb_pnl)}</td>
+    <td>${r.z.toFixed(2)}</td><td>${r.stage}</td><td style="font-family:monospace">${r.addr}</td>
+  </tr>`).join("");
+}
+
+function exportCsv(){
+  if (!lastData || !lastData.candidates.length) return;
+  const cols = ["gates","alpha_score","name","primary_market","markets","pnl","roi","edge","z","ex5_pnl","ex5_pct","pnl_30d","events","no_sell","redeem","core_pct","hedge_pct","addr"];
+  const lines = [cols.join(",")];
+  lastData.candidates.forEach(c => {
+    lines.push(cols.map(k => {
+      let v = k==="markets" ? (c.markets||[]).join("|") : c[k];
+      return `"${String(v??"").replace(/"/g,'""')}"`;
+    }).join(","));
+  });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([lines.join("\n")], {type:"text/csv;charset=utf-8"}));
+  a.download = `polymarket_v11_ftlc_${Date.now()}.csv`;
+  a.click();
+}
+
+function runClob(){
+  const s = document.getElementById("clobSec").value;
+  const out = document.getElementById("clobOut");
+  out.textContent = "Đang khởi chạy pm_scanner + scanner_core_ftlc...";
+  const es = new EventSource("/api/clob/run?seconds=" + s);
+  es.onmessage = ev => {
+    const d = JSON.parse(ev.data);
+    if (d.type === "status") out.textContent = d.msg;
+    else if (d.type === "done") { es.close(); out.textContent = "=== pm_scanner ===\n" + d.scanner + "\n=== scanner_core_ftlc ===\n" + d.core; }
+    else if (d.type === "error") { es.close(); out.textContent = "Lỗi: " + d.msg; }
+  };
+}
+</script>
+</body>
+</html>

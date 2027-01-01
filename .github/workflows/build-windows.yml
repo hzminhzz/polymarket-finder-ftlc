@@ -1,0 +1,61 @@
+name: Build PolymarketFinder Windows (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout polymarket-finder
+        uses: actions/checkout@v4
+
+      - name: Checkout chadcn (jasonkneen/chadcn)
+        uses: actions/checkout@v4
+        with:
+          repository: jasonkneen/chadcn
+          path: chadcn
+
+      - name: Install Qt 6.8 (MSVC 2022 64-bit)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          install-deps: 'false'
+
+      - name: Setup MSVC + Ninja
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build chadcn SDK (native Qt6 widgets)
+        shell: pwsh
+        run: |
+          cmake -S chadcn -B chadcn/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DSHADCN_BUILD_EXAMPLES=OFF -DSHADCN_BUILD_TESTS=OFF -DSHADCN_BUILD_GALLERY=OFF
+          cmake --build chadcn/build --target shadcn_core shadcn_widgets -j 4
+
+      - name: Build PolymarketFinder.exe (chadcn Qt6 Desktop App)
+        shell: pwsh
+        run: |
+          cmake -S desktop -B desktop/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCHADCN_ROOT="$PWD/chadcn" -DCHADCN_BUILD="$PWD/chadcn/build"
+          cmake --build desktop/build -j 4
+
+      - name: Package Portable PolymarketFinder-win64.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/PolymarketFinder | Out-Null
+          Copy-Item desktop/build/PolymarketFinder.exe dist/PolymarketFinder/
+          Copy-Item -Recurse config dist/PolymarketFinder/config
+          windeployqt --release --no-translations --no-opengl-sw dist/PolymarketFinder/PolymarketFinder.exe
+          Compress-Archive -Path dist/PolymarketFinder/* -DestinationPath PolymarketFinder-win64.zip
+
+      - name: Upload Portable Windows App Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PolymarketFinder-win64
+          path: PolymarketFinder-win64.zip
