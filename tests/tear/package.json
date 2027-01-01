@@ -1,0 +1,13 @@
+{
+  "name": "polymarket-finder-tear-tests",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:tear": "TEAR_CALL_TIMEOUT_MS=25000 bunx --bun tear test daemon.tear.ts --runs 20",
+    "test:pbt": "bun test pbt.test.ts"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.4.0"
+  }
+}

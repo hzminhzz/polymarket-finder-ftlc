@@ -7,3 +7,6 @@ third_party/
 
 desktop/build/
 data/
+
+tests/tear/node_modules/
+.tear-failures/
