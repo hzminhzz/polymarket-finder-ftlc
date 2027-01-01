@@ -161,3 +161,68 @@ describe("pm_wallet_ftlc Tear Property-Based Tests", () => {
     ),
   );
 });
+
+describe("pm_wallet_ftlc DEEP_ANALYZE & CLOB_SCAN Tear PBT", () => {
+  propTest(
+    "DEEP_ANALYZE parameter fuzzing: negative/zero/extreme lag, slippage & stake yield finite JSON metrics",
+    { maxRuns: 15 },
+    property(
+      gen.constantFrom(-60, 0, 5, 300, 3600),
+      gen.constantFrom(-50, 0, 50, 500),
+      gen.constantFrom(-100, 0, 10, 1000),
+      async (lagSec, slipBps, stake) => {
+        const dir = mkdtempSync(join(tmpdir(), "tear-pbt-deep-"));
+        const dbPath = join(dir, "deep.sqlite");
+        try {
+          if (existsSync(FIXTURE_DB)) {
+            copyFileSync(FIXTURE_DB, dbPath);
+            const db = new Database(dbPath);
+            db.run("UPDATE wallet_cache_v11 SET ts = ?", [Math.floor(Date.now() / 1000)]);
+            db.close();
+          }
+          const cmd = `DEEP_ANALYZE|0x01ced860d8dca5d7987579d2a2635df8520d27a2|${lagSec}|${slipBps}|${stake}`;
+          const { exitCode, out } = await runDaemonBatch(dbPath, [cmd]);
+          expect(exitCode).toBe(0);
+          const parsed = out.map((l) => JSON.parse(l) as Record<string, unknown>);
+          const res = parsed.find((m) => m.type === "deep_result");
+          expect(res).toBeDefined();
+          expect(Number.isFinite(Number(res!.wallet_pnl))).toBe(true);
+          expect(Number.isFinite(Number(res!.copy_pnl))).toBe(true);
+          expect(Number.isFinite(Number(res!.copy_sharpe))).toBe(true);
+          expect(Number.isFinite(Number(res!.copy_pf))).toBe(true);
+          expect(Number(res!.buys) + Number(res!.sells) + Number(res!.redeems)).toBeLessThanOrEqual(
+            Number(res!.events_total),
+          );
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    ),
+  );
+
+  propTest(
+    "CLOB_SCAN limit fuzzing: negative/zero/small limits never crash and return valid [0,1] quotes",
+    { maxRuns: 10 },
+    property(gen.constantFrom(-10, 0, 1, 3, 5), async (limit) => {
+      const dir = mkdtempSync(join(tmpdir(), "tear-pbt-clob-"));
+      const dbPath = join(dir, "clob.sqlite");
+      try {
+        const { exitCode, out } = await runDaemonBatch(dbPath, [`CLOB_SCAN|${limit}`]);
+        expect(exitCode).toBe(0);
+        const parsed = out.map((l) => JSON.parse(l) as Record<string, unknown>);
+        const res = parsed.find((m) => m.type === "clob_result");
+        expect(res).toBeDefined();
+        const books = res!.books as Array<Record<string, unknown>>;
+        expect(books.length).toBe(Number(res!.count));
+        for (const b of books) {
+          expect(Number(b.bid)).toBeGreaterThanOrEqual(0);
+          expect(Number(b.bid)).toBeLessThanOrEqual(1);
+          expect(Number(b.ask)).toBeGreaterThanOrEqual(0);
+          expect(Number(b.ask)).toBeLessThanOrEqual(1);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }),
+  );
+});
