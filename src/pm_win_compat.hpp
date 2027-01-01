@@ -7,6 +7,15 @@
 //   - soa::Vector<PosSoA>
 //   - Windows Schannel HTTP/2 libcurl + sqlite3 + zlib + Windows system proxy detection.
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -22,12 +31,6 @@
 #include <zlib.h>
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <winhttp.h>
 #endif
