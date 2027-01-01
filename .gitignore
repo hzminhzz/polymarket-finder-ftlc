@@ -10,3 +10,4 @@ data/
 
 tests/tear/node_modules/
 .tear-failures/
+.gemclimb/
