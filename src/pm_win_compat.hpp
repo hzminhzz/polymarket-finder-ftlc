@@ -33,6 +33,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#include <shellapi.h>
 #endif
 
 // ---- config/engine.toml mirror ----
@@ -46,9 +47,9 @@ struct EngineToml {
 };
 
 inline constexpr EngineToml ENGINE_CFG = {
-    "11.0-ftlc-win-native",
+    "12.3-ftlc-win-native",
     96,
-    8,
+    24,
     43200,
     5000,
     12000

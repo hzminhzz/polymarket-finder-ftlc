@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -431,7 +432,11 @@ struct TwoLayerCache {
 
     bool open(DynLibs* l, const std::string& path) {
         lib = l;
-        if (lib->sqlite3_open(path.c_str(), &db) != 0) return false;
+        if (lib->sqlite3_open(path.c_str(), &db) != 0) {
+            std::fprintf(stderr, "[cache] sqlite3_open failed for path: %s\n", path.c_str());
+            db = nullptr;
+            return false;
+        }
         lib->sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;", nullptr, nullptr, nullptr);
         lib->sqlite3_exec(db, wallet_cache_v11::sql_create, nullptr, nullptr, nullptr);
         lib->sqlite3_exec(db, scan_runs_v11::sql_create, nullptr, nullptr, nullptr);
@@ -463,10 +468,11 @@ struct TwoLayerCache {
         ram[key] = {ts, std::move(zblob)};
     }
 
-    bool get(const std::string& key, int64_t now_ts, std::string& out) {
+    bool get(const std::string& key, int64_t now_ts, std::string& out, int64_t custom_ttl = -1) {
+        const int64_t eff_ttl = (custom_ttl > 0) ? custom_ttl : ttl_sec;
         auto it = ram.find(key);
         if (it != ram.end()) {
-            if (now_ts - it->second.ts <= ttl_sec) {
+            if (now_ts - it->second.ts <= eff_ttl) {
                 if (decompress_blob(it->second.zblob.data(), it->second.zblob.size(), out)) return true;
             }
             ram.erase(it);
@@ -478,7 +484,7 @@ struct TwoLayerCache {
         bool ok = false;
         if (lib->sqlite3_step(stmt) == 100) {
             int64_t ts = lib->sqlite3_column_int64(stmt, 0);
-            if (now_ts - ts <= ttl_sec) {
+            if (now_ts - ts <= eff_ttl) {
                 const void* blob = lib->sqlite3_column_blob(stmt, 1);
                 int blen = lib->sqlite3_column_bytes(stmt, 1);
                 if (blob && blen > 4 && decompress_blob(blob, static_cast<size_t>(blen), out)) {
@@ -623,13 +629,20 @@ struct Http2Reactor {
     };
 
     // Execute up to `max_inflight` HTTP/2 multiplexed streams over warm persistent TLS connections
+    void reset_counters() {
+        rate_429 = 0;
+        http_calls = 0;
+        cache_hits = 0;
+    }
+
     void batch_get(
         const std::vector<std::string>& urls,
         const std::vector<std::string>& cache_keys,
         TwoLayerCache* cache,
         int64_t now_ts,
         int max_inflight,
-        std::vector<std::string>& out_bodies
+        std::vector<std::string>& out_bodies,
+        int64_t custom_ttl = -1
     ) {
         const size_t N = urls.size();
         out_bodies.assign(N, {});
@@ -638,7 +651,7 @@ struct Http2Reactor {
         std::vector<size_t> miss_idx;
         miss_idx.reserve(N);
         for (size_t i = 0; i < N; ++i) {
-            if (cache && !cache_keys.empty() && !cache_keys[i].empty() && cache->get(cache_keys[i], now_ts, out_bodies[i])) {
+            if (cache && !cache_keys.empty() && !cache_keys[i].empty() && cache->get(cache_keys[i], now_ts, out_bodies[i], custom_ttl)) {
                 ++cache_hits;
             } else {
                 miss_idx.push_back(i);
@@ -676,7 +689,7 @@ struct Http2Reactor {
             lib->curl_easy_setopt_long(h, 156, static_cast<long>(ENGINE_CFG.connect_timeout_ms));
             lib->curl_easy_setopt_long(h, 155, static_cast<long>(ENGINE_CFG.request_timeout_ms));
             lib->curl_easy_setopt_long(h, 99, 1L);
-            lib->curl_easy_setopt_long(h, 237, 1L);
+            lib->curl_easy_setopt_long(h, 237, 0L);
             lib->curl_easy_setopt_long(h, 213, 1L);
         };
 
@@ -689,7 +702,7 @@ struct Http2Reactor {
         }
         size_t q_head = 0;
         int active = 0;
-        int cur_limit = std::min(conc, 40);
+        int cur_limit = conc;
         int ok_streak = 0;
         double ewma_lat_ms = 250.0;
         auto pause_until = std::chrono::steady_clock::now();
@@ -744,11 +757,11 @@ struct Http2Reactor {
                             ewma_lat_ms = 0.85 * ewma_lat_ms + 0.15 * lat_ms;
                             // Polymarket Cloudflare IP-throttling queues requests before 429;
                             // smoothly trim concurrency if EWMA latency climbs > 1.8s.
-                            if (ewma_lat_ms > 1800.0 && cur_limit > 16) {
+                            if (ewma_lat_ms > 3500.0 && cur_limit > 16) {
                                 cur_limit = std::max(16, (cur_limit * 4) / 5);
                                 ok_streak = 0;
-                            } else if (++ok_streak >= 24 && cur_limit < conc && ewma_lat_ms < 1100.0) {
-                                cur_limit = std::min(conc, cur_limit + 4);
+                            } else if (++ok_streak >= 16 && cur_limit < conc && ewma_lat_ms < 2200.0) {
+                                cur_limit = std::min(conc, cur_limit + 6);
                                 ok_streak = 0;
                             }
                         } else if ((code == 429 || code >= 500 || msg->data.result != 0) && st->retries < 4) {
@@ -788,6 +801,204 @@ struct Http2Reactor {
             }
         }
         if (cache && !to_cache.empty()) cache->put_batch(to_cache, now_ts);
+    }
+
+    // Zero-barrier streaming curl_multi driver:
+    // Whenever any request completes (or hits cache), `on_done` may immediately enqueue
+    // follow-up cursor pages without waiting for slower wallets.
+    struct StreamJob {
+        std::string url;
+        std::string cache_key;
+        int64_t ttl = -1;
+        int64_t tag = 0;
+        int retries = 0;
+        int retry_after_ms = 0;
+        long http_code = 0;
+        std::string body;
+        void* easy = nullptr;
+        std::chrono::steady_clock::time_point t_start;
+    };
+
+    void stream_run(
+        const std::vector<StreamJob>& initial_jobs,
+        TwoLayerCache* cache,
+        int64_t now_ts,
+        int max_inflight,
+        const std::function<void(int64_t tag, std::string&& body, bool ok, std::function<void(StreamJob)>)>& on_done
+    ) {
+        if (initial_jobs.empty()) return;
+        const int conc = std::max(4, max_inflight);
+        std::vector<StreamJob*> owned;
+        owned.reserve(initial_jobs.size() * 4);
+        std::vector<StreamJob*> queue;
+        queue.reserve(initial_jobs.size() * 2);
+        std::vector<std::pair<std::string, std::string>> to_cache;
+        to_cache.reserve(initial_jobs.size() * 2);
+
+        auto enqueue = [&](StreamJob j) {
+            if (cache && !j.cache_key.empty()) {
+                std::string cached_body;
+                if (cache->get(j.cache_key, now_ts, cached_body, j.ttl)) {
+                    ++cache_hits;
+                    // Handle cache hits synchronously in a stack-safe queue? Better: defer via hit_q
+                }
+            }
+            StreamJob* p = new StreamJob(std::move(j));
+            owned.push_back(p);
+            queue.push_back(p);
+        };
+
+        std::vector<StreamJob> hit_q;
+        std::function<void(StreamJob)> smart_enqueue = [&](StreamJob j) {
+            if (cache && !j.cache_key.empty()) {
+                std::string cached_body;
+                if (cache->get(j.cache_key, now_ts, cached_body, j.ttl)) {
+                    ++cache_hits;
+                    j.body = std::move(cached_body);
+                    hit_q.push_back(std::move(j));
+                    return;
+                }
+            }
+            StreamJob* p = new StreamJob(std::move(j));
+            owned.push_back(p);
+            queue.push_back(p);
+        };
+        (void)enqueue;
+
+        for (const auto& j : initial_jobs) smart_enqueue(j);
+
+        auto drain_hits = [&]() {
+            while (!hit_q.empty()) {
+                StreamJob h = std::move(hit_q.back());
+                hit_q.pop_back();
+                on_done(h.tag, std::move(h.body), true, smart_enqueue);
+            }
+        };
+        drain_hits();
+
+        if (queue.empty()) {
+            for (StreamJob* p : owned) delete p;
+            return;
+        }
+
+        std::vector<void*> handle_pool;
+        handle_pool.reserve(conc);
+        for (int i = 0; i < conc; ++i) handle_pool.push_back(lib->curl_easy_init());
+
+        auto configure = [&](void* h, StreamJob* st) {
+            st->body.clear();
+            st->http_code = 0;
+            st->retry_after_ms = 0;
+            st->t_start = std::chrono::steady_clock::now();
+            lib->curl_easy_setopt_ptr(h, 10002, st->url.c_str());
+            lib->curl_easy_setopt_ptr(h, 20011, (void*)PM_CB(curl_write_cb));
+            lib->curl_easy_setopt_ptr(h, 10001, &st->body);
+            lib->curl_easy_setopt_ptr(h, 20079, (void*)PM_CB(curl_header_cb));
+            lib->curl_easy_setopt_ptr(h, 10029, &st->retry_after_ms);
+            lib->curl_easy_setopt_ptr(h, 10103, st);
+            if (hdrs) lib->curl_easy_setopt_ptr(h, 10023, hdrs);
+            if (!lib->win_proxy.empty()) lib->curl_easy_setopt_ptr(h, 10004, lib->win_proxy.c_str());
+            lib->curl_easy_setopt_long(h, 84, 4L);
+            lib->curl_easy_setopt_ptr(h, 10102, "");
+            lib->curl_easy_setopt_ptr(h, 10018, "PolymarketFinder/12.3");
+            lib->curl_easy_setopt_long(h, 156, static_cast<long>(ENGINE_CFG.connect_timeout_ms));
+            lib->curl_easy_setopt_long(h, 155, static_cast<long>(ENGINE_CFG.request_timeout_ms));
+            lib->curl_easy_setopt_long(h, 99, 1L);
+            lib->curl_easy_setopt_long(h, 237, 0L); // PIPEWAIT=0
+            lib->curl_easy_setopt_long(h, 213, 1L);
+        };
+
+        size_t q_head = 0;
+        int active = 0;
+        int cur_limit = conc;
+        int ok_streak = 0;
+        double ewma_lat_ms = 250.0;
+        auto pause_until = std::chrono::steady_clock::now();
+
+        auto pump = [&]() {
+            auto now = std::chrono::steady_clock::now();
+            if (now < pause_until) return;
+            while (q_head < queue.size() && !handle_pool.empty() && active < cur_limit) {
+                StreamJob* st = queue[q_head++];
+                void* h = handle_pool.back();
+                handle_pool.pop_back();
+                st->easy = h;
+                configure(h, st);
+                lib->curl_multi_add_handle(multi, h);
+                ++http_calls;
+                ++active;
+            }
+        };
+
+        pump();
+        while (active > 0 || q_head < queue.size() || !hit_q.empty()) {
+            drain_hits();
+            if (active == 0 && q_head < queue.size()) {
+                auto now = std::chrono::steady_clock::now();
+                if (now < pause_until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                pump();
+                if (active == 0) break;
+            }
+            int running = 0;
+            lib->curl_multi_perform(multi, &running);
+
+            int msgs_left = 0;
+            while (CurlMsg* msg = lib->curl_multi_info_read(multi, &msgs_left)) {
+                if (msg->msg == 1) {
+                    void* h = msg->easy_handle;
+                    StreamJob* st = nullptr;
+                    lib->curl_easy_getinfo_ptr(h, 1048597, &st);
+                    long code = 0;
+                    lib->curl_easy_getinfo_ptr(h, 2097154, &code);
+                    lib->curl_multi_remove_handle(multi, h);
+                    handle_pool.push_back(h);
+                    --active;
+                    if (!st) continue;
+                    const double lat_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - st->t_start).count();
+                    st->easy = nullptr;
+                    st->http_code = code;
+                    if (msg->data.result == 0 && code == 200) {
+                        ewma_lat_ms = 0.85 * ewma_lat_ms + 0.15 * lat_ms;
+                        if (ewma_lat_ms > 3500.0 && cur_limit > 16) {
+                            cur_limit = std::max(16, (cur_limit * 4) / 5);
+                            ok_streak = 0;
+                        } else if (++ok_streak >= 16 && cur_limit < conc && ewma_lat_ms < 2200.0) {
+                            cur_limit = std::min(conc, cur_limit + 6);
+                            ok_streak = 0;
+                        }
+                        if (cache && !st->cache_key.empty() && !st->body.empty()) {
+                            to_cache.emplace_back(st->cache_key, st->body);
+                        }
+                        on_done(st->tag, std::move(st->body), true, smart_enqueue);
+                    } else if ((code == 429 || code >= 500 || msg->data.result != 0) && st->retries < 4) {
+                        if (code == 429) {
+                            ++rate_429;
+                            ok_streak = 0;
+                            cur_limit = std::max(8, (cur_limit * 2) / 3);
+                            int backoff_ms = st->retry_after_ms > 0
+                                ? st->retry_after_ms
+                                : (300 + st->retries * 350);
+                            pause_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(backoff_ms);
+                        }
+                        ++st->retries;
+                        queue.push_back(st);
+                    } else {
+                        on_done(st->tag, std::string{}, false, smart_enqueue);
+                    }
+                }
+            }
+            drain_hits();
+            pump();
+            if (active > 0) {
+                int numfds = 0;
+                lib->curl_multi_poll(multi, nullptr, 0, 20, &numfds);
+            }
+        }
+
+        for (void* h : handle_pool) lib->curl_easy_cleanup(h);
+        if (cache && !to_cache.empty()) cache->put_batch(to_cache, now_ts);
+        for (StreamJob* p : owned) delete p;
     }
 };
 
@@ -1781,24 +1992,49 @@ int main(int argc, char** argv) {
     double analyze_slip = 50.0;
     double analyze_stake = 100.0;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
+    std::vector<std::string> args_utf8;
+#ifdef _WIN32
+    {
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv && wargc > 0) {
+            args_utf8.reserve(wargc);
+            for (int i = 0; i < wargc; ++i) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                if (len > 1) {
+                    std::string u8(static_cast<size_t>(len - 1), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u8.data(), len, nullptr, nullptr);
+                    args_utf8.push_back(std::move(u8));
+                } else {
+                    args_utf8.emplace_back();
+                }
+            }
+            LocalFree(wargv);
+        }
+    }
+#else
+    args_utf8.reserve(argc);
+    for (int i = 0; i < argc; ++i) args_utf8.emplace_back(argv[i]);
+#endif
+    const int narg = static_cast<int>(args_utf8.size());
+    for (int i = 1; i < narg; ++i) {
+        const std::string& a = args_utf8[i];
         if (a == "--daemon") daemon = true;
         else if (a == "--geoblock") only_geoblock = true;
         else if (a == "--clob-scan") only_clob = true;
         else if (a == "--dump-all-t3") dump_all_t3 = true;
-        else if (a == "--analyze" && i + 1 < argc) analyze_addr = argv[++i];
-        else if (a == "--lag" && i + 1 < argc) analyze_lag = std::atoi(argv[++i]);
-        else if (a == "--slip" && i + 1 < argc) analyze_slip = std::atof(argv[++i]);
-        else if (a == "--stake" && i + 1 < argc) analyze_stake = std::atof(argv[++i]);
-        else if ((a == "--markets" || a == "--category") && i + 1 < argc) sp.markets = split_csv(argv[++i]);
-        else if (a == "--range" && i + 1 < argc) sp.range = argv[++i];
-        else if (a == "--order" && i + 1 < argc) sp.order = argv[++i];
-        else if (a == "--top" && i + 1 < argc) sp.top_n = std::atoi(argv[++i]);
-        else if (a == "--window" && i + 1 < argc) sp.window_days = std::atoi(argv[++i]);
-        else if ((a == "--streams" || a == "--workers") && i + 1 < argc) sp.streams = std::atoi(argv[++i]);
-        else if (a == "--merge-vol" && i + 1 < argc) sp.merge_vol = (std::atoi(argv[++i]) != 0);
-        else if (a == "--db" && i + 1 < argc) db_path = argv[++i];
+        else if (a == "--analyze" && i + 1 < narg) analyze_addr = args_utf8[++i];
+        else if (a == "--lag" && i + 1 < narg) analyze_lag = std::atoi(args_utf8[++i].c_str());
+        else if (a == "--slip" && i + 1 < narg) analyze_slip = std::atof(args_utf8[++i].c_str());
+        else if (a == "--stake" && i + 1 < narg) analyze_stake = std::atof(args_utf8[++i].c_str());
+        else if ((a == "--markets" || a == "--category") && i + 1 < narg) sp.markets = split_csv(args_utf8[++i]);
+        else if (a == "--range" && i + 1 < narg) sp.range = args_utf8[++i];
+        else if (a == "--order" && i + 1 < narg) sp.order = args_utf8[++i];
+        else if (a == "--top" && i + 1 < narg) sp.top_n = std::atoi(args_utf8[++i].c_str());
+        else if (a == "--window" && i + 1 < narg) sp.window_days = std::atoi(args_utf8[++i].c_str());
+        else if ((a == "--streams" || a == "--workers") && i + 1 < narg) sp.streams = std::atoi(args_utf8[++i].c_str());
+        else if (a == "--merge-vol" && i + 1 < narg) sp.merge_vol = (std::atoi(args_utf8[++i].c_str()) != 0);
+        else if (a == "--db" && i + 1 < narg) db_path = args_utf8[++i];
     }
 
     TwoLayerCache cache;

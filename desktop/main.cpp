@@ -177,6 +177,7 @@ public:
         windowSel_->addItem("90 ngày gần nhất", 90);
         windowSel_->addItem("180 ngày gần nhất", 180);
         windowSel_->addItem("365 ngày gần nhất", 365);
+        windowSel_->addItem("Toàn thời gian (All-Time)", 0);
         windowSel_->setCurrentIndex(1);
         sbLay->addWidget(windowSel_);
 
@@ -306,10 +307,25 @@ public:
         ctrlRow->addStretch();
         scanBtn_ = new Button("⚡ QUÉT NHANH", &wfPage);
         scanBtn_->setVariant(Variant::Destructive);
-        scanBtn_->setMinimumWidth(155);
+        scanBtn_->setMinimumWidth(145);
         connect(scanBtn_, &QPushButton::clicked, this, &PolymarketWindow::startScan);
         ctrlRow->addWidget(scanBtn_);
+
+        cancelBtn_ = new Button("⏹ Dừng", &wfPage);
+        cancelBtn_->setVariant(Variant::Outline);
+        cancelBtn_->setEnabled(false);
+        connect(cancelBtn_, &QPushButton::clicked, this, &PolymarketWindow::cancelScan);
+        ctrlRow->addWidget(cancelBtn_);
         wfLay->addLayout(ctrlRow);
+
+        scanWatchdog_ = new QTimer(this);
+        scanWatchdog_->setSingleShot(true);
+        connect(scanWatchdog_, &QTimer::timeout, this, [this]() {
+            if (scanning_) {
+                cancelScan(true);
+                progLbl_->setText("⚠️ Quá thời gian chờ (180s) — đã tự dừng & khởi động lại Daemon.");
+            }
+        });
 
         // Progress Bar + Status
         progLbl_ = new QLabel("Sẵn sàng — bấm ⚡ QUÉT NHANH để quét đa thị trường bằng FTLC 0.6.1", &wfPage);
@@ -733,13 +749,8 @@ private:
         if (scanning_) return;
         scanning_ = true;
         scanBtn_->setEnabled(false);
-        QTimer::singleShot(90000, this, [this]() {
-            if (scanning_) {
-                scanning_ = false;
-                scanBtn_->setEnabled(true);
-                progLbl_->setText("⚠️ Quá thời gian chờ (90s) — bấm QUÉT NHANH để thử lại.");
-            }
-        });
+        if (cancelBtn_) cancelBtn_->setEnabled(true);
+        if (scanWatchdog_) scanWatchdog_->start(180000);
         progBar_->setValue(5);
         progLbl_->setText("⚡ Đang gửi lệnh quét đa thị trường tới FTLC HTTP/2 Daemon...");
 
@@ -804,9 +815,25 @@ private:
         }
     }
 
-    void handleScanResult(const QJsonObject& d) {
+    void cancelScan(bool isTimeout = false) {
+        if (!scanning_) return;
+        if (scanWatchdog_) scanWatchdog_->stop();
         scanning_ = false;
         scanBtn_->setEnabled(true);
+        if (cancelBtn_) cancelBtn_->setEnabled(false);
+        if (!isTimeout) progLbl_->setText("⏹ Đã hủy quét — đang khôi phục Daemon...");
+        if (daemon_ && daemon_->state() != QProcess::NotRunning) {
+            daemon_->kill();
+            daemon_->waitForFinished(500);
+        }
+        startDaemon();
+    }
+
+    void handleScanResult(const QJsonObject& d) {
+        if (scanWatchdog_) scanWatchdog_->stop();
+        scanning_ = false;
+        scanBtn_->setEnabled(true);
+        if (cancelBtn_) cancelBtn_->setEnabled(false);
         progBar_->setValue(100);
         const double elapsed = d["elapsed"].toDouble();
         const int totalLb = d["total_lb"].toInt();
@@ -1229,6 +1256,8 @@ private:
     QSpinBox* topSpin_ = nullptr;
     Checkbox* mergeVolChk_ = nullptr;
     Button* scanBtn_ = nullptr;
+    Button* cancelBtn_ = nullptr;
+    QTimer* scanWatchdog_ = nullptr;
     Progress* progBar_ = nullptr;
     QLabel* progLbl_ = nullptr;
     QLabel *kPass4_ = nullptr, *kLbSub_ = nullptr, *kPass3_ = nullptr, *kT3Sub_ = nullptr;

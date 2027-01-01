@@ -42,7 +42,15 @@ jobs:
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "curl[http2]:x64-windows" sqlite3:x64-windows zlib:x64-windows
 
+      - name: Cache chadcn SDK build
+        id: cache-chadcn
+        uses: actions/cache@v4
+        with:
+          path: chadcn/build
+          key: chadcn-win64-qt683-${{ hashFiles('chadcn/CMakeLists.txt') }}
+
       - name: Build chadcn SDK (native Qt6 widgets)
+        if: steps.cache-chadcn.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           cmake -S chadcn -B chadcn/build -G Ninja -DCMAKE_BUILD_TYPE=Release `

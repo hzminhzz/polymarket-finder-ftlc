@@ -1,6 +1,6 @@
 version = "11.0-ftlc-turbo"
 max_concurrent_streams = 96
-max_host_connections = 8
+max_host_connections = 24
 cache_ttl_sec = 43200
 connect_timeout_ms = 5000
 request_timeout_ms = 12000

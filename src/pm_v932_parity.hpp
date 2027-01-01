@@ -813,7 +813,19 @@ static inline EvalResult evaluate_v932(
 }
 
 // ==================== FULL 4-STAGE HTTP/2 MULTIPLEXED v9.3.2 SCANNER ====================
+static inline std::string fnv1a64_hex(std::string_view sv) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf, 16);
+}
+
 static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& cache, bool dump_all_t3 = false) {
+    http.reset_counters();
     const auto t0 = std::chrono::steady_clock::now();
     const double now_ts = static_cast<double>(std::time(nullptr));
     const double stop_ts = (sp.window_days > 0) ? (now_ts - static_cast<double>(sp.window_days) * 86400.0) : -1.0;
@@ -952,7 +964,7 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         t1_keys.push_back("v932_t1a:" + r.addr);
     }
     std::vector<std::string> t1_bodies;
-    http.batch_get(t1_urls, t1_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t1_bodies);
+    http.batch_get(t1_urls, t1_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t1_bodies, 180);
 
     struct T1Parsed { std::vector<SlimAct> acts; double last_buy_ts = -1.0; };
     std::vector<T1Parsed> t1_parsed(s1_pass.size());
@@ -976,7 +988,7 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
     }
     if (!fb_idx.empty()) {
         std::vector<std::string> fb_bodies;
-        http.batch_get(fb_urls, fb_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, fb_bodies);
+        http.batch_get(fb_urls, fb_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, fb_bodies, 180);
         for (size_t k = 0; k < fb_idx.size(); ++k) {
             std::vector<SlimAct> eb;
             parse_activity_page(fb_bodies[k], -1.0, eb);
@@ -1073,123 +1085,141 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
     }
     const int drop_t2 = static_cast<int>(t1_pass.size()) - static_cast<int>(t3_list.size());
 
-    // -------- STAGE 4 (TIER 3): PARALLEL PAGINATION + OPEN + BUY/SELL/SPLIT/MERGE ACTIVITY --------
-    emit_progress(0.58, "🔬 Chặng 4: Kiểm toán sâu 4 Lưới & Activity (" + std::to_string(t3_list.size()) + " ví)...");
-
-    // 4a. Paginate remaining settled pages in parallel waves (up to 9 extra pages)
-    for (int pg = 1; pg <= 9; ++pg) {
-        struct Job { size_t wi; int st_idx; };
-        std::vector<Job> jobs;
-        std::vector<std::string> urls, keys;
-        for (size_t i = 0; i < t3_list.size(); ++i) {
-            auto& w = t3_list[i];
-            if (w.rejected) continue;
-            for (int s = 0; s < 4; ++s) {
-                auto& m = w.st_meta[s];
-                if (m.has_more && !m.stopped && !m.next_cursor.empty()) {
-                    std::string u = "https://data-api.polymarket.com/v2/positions?user=" + w.lb.addr +
-                                    "&status=" + std::string(SETTLED_STATUSES[s]);
-                    if (s == 0) u += "&sort_by=TIMESTAMP&sort_direction=DESC";
-                    u += "&cursor=" + http.url_encode(m.next_cursor);
-                    jobs.push_back({i, s});
-                    urls.push_back(u);
-                    keys.push_back("v932_t3p_" + win_tag + "_" + std::to_string(s) + "_" + std::to_string(pg) + ":" + w.lb.addr + ":" + m.next_cursor.substr(0, 12));
-                }
-            }
-        }
-        if (jobs.empty()) break;
-        std::vector<std::string> bodies;
-        http.batch_get(urls, keys, &cache, static_cast<int64_t>(now_ts), sp.streams, bodies);
-        for (size_t k = 0; k < jobs.size(); ++k) {
-            auto& w = t3_list[jobs[k].wi];
-            int s = jobs[k].st_idx;
-            std::vector<SlimPos> more;
-            double st_stop = (s == 0) ? stop_ts : -1.0;
-            w.st_meta[s] = parse_positions_page(bodies[k], SETTLED_STATUSES[s], st_stop, more);
-            w.settled_all.insert(w.settled_all.end(), more.begin(), more.end());
-            if (count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) { w.rejected = true; w.rej_code = "BOT_30D"; }
-            else if (static_cast<int>(w.settled_all.size()) > MAX_MARKETS_WINDOW) { w.rejected = true; w.rej_code = "WINDOW_CAP"; }
-        }
-    }
-    // Check if any wallet still has truncated settled pages after 9 extra pages
-    for (auto& w : t3_list) {
-        if (w.rejected) continue;
-        for (int s = 0; s < 4; ++s) {
-            if (w.st_meta[s].has_more && !w.st_meta[s].stopped && !w.st_meta[s].next_cursor.empty()) {
-                w.rejected = true; w.rej_code = "WINDOW_CAP"; break;
-            }
-        }
-        if (!w.rejected && count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) {
-            w.rejected = true; w.rej_code = "BOT_30D";
-        }
-    }
-
-    // 4b. Parallel wave for OPEN (up to 3 pages) + SELL (8 pages) + BUY (8 pages) + SPLIT (2 pages) + MERGE (2 pages)
-    enum StreamKind { SK_OPEN = 0, SK_SELL = 1, SK_BUY = 2, SK_SPLIT = 3, SK_MERGE = 4 };
-    struct StreamState { std::string cursor; bool active = false; int pages = 0; int max_pages = 0; };
-    std::vector<std::array<StreamState, 5>> streams(t3_list.size());
-    for (size_t i = 0; i < t3_list.size(); ++i) {
-        if (t3_list[i].rejected) continue;
-        streams[i][SK_OPEN]  = {"", true, 0, 3};
-        streams[i][SK_SELL]  = {"", true, 0, MAX_ACT_PAGES};
-        streams[i][SK_BUY]   = {"", true, 0, MAX_ACT_PAGES};
-        streams[i][SK_SPLIT] = {"", true, 0, 2};
-        streams[i][SK_MERGE] = {"", true, 0, 2};
-    }
-
+    // -------- STAGE 4 (TIER 3): ZERO-BARRIER STREAMING PIPELINE (SETTLED + OPEN + ACTIVITY) --------
+    emit_progress(0.58, "🔬 Chặng 4: Streaming HTTP/2 Zero-Barrier (" + std::to_string(t3_list.size()) + " ví)...");
     const std::string start_q = (stop_ts > 0.0) ? ("&start=" + std::to_string(static_cast<int64_t>(stop_ts))) : "";
-    for (int wave = 0; wave < MAX_ACT_PAGES; ++wave) {
-        struct SJob { size_t wi; int sk; };
-        std::vector<SJob> jobs;
-        std::vector<std::string> urls, keys;
-        for (size_t i = 0; i < t3_list.size(); ++i) {
-            if (t3_list[i].rejected) continue;
-            const std::string& addr = t3_list[i].lb.addr;
-            for (int sk = 0; sk < 5; ++sk) {
-                auto& ss = streams[i][sk];
-                if (!ss.active || ss.pages >= ss.max_pages) continue;
-                std::string u;
-                if (sk == SK_OPEN) {
-                    u = "https://data-api.polymarket.com/v2/positions?user=" + addr + "&status=OPEN";
-                    if (ss.pages == 0) u += "&limit=500"; else u += "&cursor=" + http.url_encode(ss.cursor);
-                } else {
-                    u = "https://data-api.polymarket.com/v2/activity?user=" + addr;
-                    if (sk == SK_SELL) u += "&type=TRADE&side=SELL" + start_q;
-                    else if (sk == SK_BUY) u += "&type=TRADE&side=BUY" + start_q;
-                    else if (sk == SK_SPLIT) u += "&type=SPLIT" + start_q;
-                    else u += "&type=MERGE" + start_q;
-                    if (ss.pages == 0) u += "&limit=500"; else u += "&cursor=" + http.url_encode(ss.cursor);
-                }
-                jobs.push_back({i, sk});
-                urls.push_back(u);
-                keys.push_back("v932_s" + std::to_string(sk) + "_" + win_tag + "_p" + std::to_string(ss.pages) + ":" + addr + ":" + ss.cursor.substr(0, 12));
+
+    enum StreamKind { SK_SETTLED_BASE = 0, SK_OPEN = 4, SK_SELL = 5, SK_BUY = 6, SK_SPLIT = 7, SK_MERGE = 8 };
+    struct PerWalletStream {
+        bool act_started = false;
+        int settled_pending = 0;
+        std::array<int, 4> settled_pg = {0, 0, 0, 0};
+        std::array<int, 5> act_pg = {0, 0, 0, 0, 0};
+        std::array<int, 5> act_max = {3, MAX_ACT_PAGES, MAX_ACT_PAGES, 2, 2};
+        std::array<std::string, 5> act_cur;
+    };
+    std::vector<PerWalletStream> pw(t3_list.size());
+    std::vector<Http2Reactor::StreamJob> init_jobs;
+    init_jobs.reserve(t3_list.size() * 6);
+
+    auto make_act_job = [&](size_t wi, int sk_off) -> Http2Reactor::StreamJob {
+        const std::string& addr = t3_list[wi].lb.addr;
+        const int pg = pw[wi].act_pg[sk_off];
+        const std::string& cur = pw[wi].act_cur[sk_off];
+        std::string u;
+        if (sk_off == 0) {
+            u = "https://data-api.polymarket.com/v2/positions?user=" + addr + "&status=OPEN";
+        } else {
+            u = "https://data-api.polymarket.com/v2/activity?user=" + addr;
+            if (sk_off == 1) u += "&type=TRADE&side=SELL" + start_q;
+            else if (sk_off == 2) u += "&type=TRADE&side=BUY" + start_q;
+            else if (sk_off == 3) u += "&type=SPLIT" + start_q;
+            else u += "&type=MERGE" + start_q;
+        }
+        if (pg == 0) u += "&limit=500";
+        else u += "&cursor=" + http.url_encode(cur);
+        std::string key = "v932_s" + std::to_string(sk_off) + "_" + win_tag + "_p" + std::to_string(pg) + ":" + addr + ":" + fnv1a64_hex(cur);
+        int64_t tag = static_cast<int64_t>((wi << 4) | (SK_OPEN + sk_off));
+        return Http2Reactor::StreamJob{u, key, -1, tag};
+    };
+
+    auto start_act_streams = [&](size_t wi, const std::function<void(Http2Reactor::StreamJob)>& enqueue) {
+        if (t3_list[wi].rejected || pw[wi].act_started) return;
+        pw[wi].act_started = true;
+        for (int sk_off = 0; sk_off < 5; ++sk_off) {
+            enqueue(make_act_job(wi, sk_off));
+        }
+    };
+
+    // Seed all pending settled pages first; any wallet that already finished Stage 3 starts OPEN/ACTIVITY immediately!
+    for (size_t i = 0; i < t3_list.size(); ++i) {
+        auto& w = t3_list[i];
+        if (w.rejected) continue;
+        for (int st = 0; st < 4; ++st) {
+            auto& m = w.st_meta[st];
+            if (m.has_more && !m.stopped && !m.next_cursor.empty()) {
+                pw[i].settled_pending++;
+                pw[i].settled_pg[st] = 1;
+                std::string u = "https://data-api.polymarket.com/v2/positions?user=" + w.lb.addr +
+                                "&status=" + std::string(SETTLED_STATUSES[st]);
+                if (st == 0) u += "&sort_by=TIMESTAMP&sort_direction=DESC";
+                u += "&cursor=" + http.url_encode(m.next_cursor);
+                std::string key = "v932_t3p_" + win_tag + "_" + std::to_string(st) + "_1:" + w.lb.addr + ":" + fnv1a64_hex(m.next_cursor);
+                int64_t tag = static_cast<int64_t>((i << 4) | st);
+                init_jobs.push_back(Http2Reactor::StreamJob{u, key, -1, tag});
             }
         }
-        if (jobs.empty()) break;
-        std::vector<std::string> bodies;
-        http.batch_get(urls, keys, &cache, static_cast<int64_t>(now_ts), sp.streams, bodies);
-        for (size_t k = 0; k < jobs.size(); ++k) {
-            size_t wi = jobs[k].wi;
-            int sk = jobs[k].sk;
-            auto& ss = streams[wi][sk];
-            ss.pages += 1;
-            PageMeta pm;
-            if (sk == SK_OPEN) {
-                pm = parse_positions_page(bodies[k], "OPEN", -1.0, t3_list[wi].open_all);
-            } else {
-                pm = parse_activity_page(bodies[k], stop_ts, t3_list[wi].act_all);
-            }
-            bool cont = pm.has_more && !pm.stopped && !pm.next_cursor.empty() && pm.next_cursor != ss.cursor;
-            if (cont && ss.pages < ss.max_pages) {
-                ss.cursor = pm.next_cursor;
-            } else {
-                if (sk == SK_SELL && cont) t3_list[wi].sells_complete = false;
-                ss.active = false;
+        if (pw[i].settled_pending == 0) {
+            pw[i].act_started = true;
+            for (int sk_off = 0; sk_off < 5; ++sk_off) {
+                init_jobs.push_back(make_act_job(i, sk_off));
             }
         }
     }
 
-    // 4c. Build Canonical Ledger & Evaluate Exact 4 Gates
+    http.stream_run(init_jobs, &cache, static_cast<int64_t>(now_ts), sp.streams,
+        [&](int64_t tag, std::string&& body, bool ok, std::function<void(Http2Reactor::StreamJob)> enqueue) {
+            const size_t wi = static_cast<size_t>(tag >> 4);
+            const int kind = static_cast<int>(tag & 0xF);
+            auto& w = t3_list[wi];
+            if (w.rejected) return;
+
+            if (kind < 4) {
+                pw[wi].settled_pending--;
+                if (ok && !body.empty()) {
+                    std::vector<SlimPos> more;
+                    double st_stop = (kind == 0) ? stop_ts : -1.0;
+                    w.st_meta[kind] = parse_positions_page(body, SETTLED_STATUSES[kind], st_stop, more);
+                    w.settled_all.insert(w.settled_all.end(), more.begin(), more.end());
+                    if (count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) {
+                        w.rejected = true; w.rej_code = "BOT_30D"; return;
+                    }
+                    if (static_cast<int>(w.settled_all.size()) > MAX_MARKETS_WINDOW) {
+                        w.rejected = true; w.rej_code = "WINDOW_CAP"; return;
+                    }
+                    auto& m = w.st_meta[kind];
+                    if (m.has_more && !m.stopped && !m.next_cursor.empty()) {
+                        if (pw[wi].settled_pg[kind] >= 9) {
+                            w.rejected = true; w.rej_code = "WINDOW_CAP"; return;
+                        }
+                        pw[wi].settled_pg[kind]++;
+                        pw[wi].settled_pending++;
+                        std::string u = "https://data-api.polymarket.com/v2/positions?user=" + w.lb.addr +
+                                        "&status=" + std::string(SETTLED_STATUSES[kind]);
+                        if (kind == 0) u += "&sort_by=TIMESTAMP&sort_direction=DESC";
+                        u += "&cursor=" + http.url_encode(m.next_cursor);
+                        std::string key = "v932_t3p_" + win_tag + "_" + std::to_string(kind) + "_" +
+                                          std::to_string(pw[wi].settled_pg[kind]) + ":" + w.lb.addr + ":" + fnv1a64_hex(m.next_cursor);
+                        enqueue(Http2Reactor::StreamJob{u, key, -1, tag});
+                        return;
+                    }
+                }
+                if (pw[wi].settled_pending == 0) {
+                    if (count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) {
+                        w.rejected = true; w.rej_code = "BOT_30D"; return;
+                    }
+                    start_act_streams(wi, enqueue);
+                }
+            } else {
+                const int sk_off = kind - SK_OPEN;
+                pw[wi].act_pg[sk_off]++;
+                if (!ok || body.empty()) return;
+                PageMeta pm;
+                if (sk_off == 0) {
+                    pm = parse_positions_page(body, "OPEN", -1.0, w.open_all);
+                } else {
+                    pm = parse_activity_page(body, stop_ts, w.act_all);
+                }
+                bool cont = pm.has_more && !pm.stopped && !pm.next_cursor.empty() && pm.next_cursor != pw[wi].act_cur[sk_off];
+                if (cont && pw[wi].act_pg[sk_off] < pw[wi].act_max[sk_off]) {
+                    pw[wi].act_cur[sk_off] = pm.next_cursor;
+                    enqueue(make_act_job(wi, sk_off));
+                } else if (sk_off == 1 && cont) {
+                    w.sells_complete = false;
+                }
+            }
+        });
+
     emit_progress(0.93, "⚡ Chấm 4 Lưới chuẩn v9.3.2 (Event-Z Weather + Hold + ZeroSell)...");
     struct CandOut {
         LbRec lb;
