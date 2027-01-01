@@ -1,4 +1,9 @@
-#include <shadcn/shadcn.hpp>
+#include <shadcn/widgets.hpp>
+#include <shadcn/controls.hpp>
+#include <shadcn/data.hpp>
+#include <shadcn/navigation.hpp>
+#include <shadcn/feedback.hpp>
+#include <shadcn/canvas.hpp>
 
 #include <QApplication>
 #include <QClipboard>

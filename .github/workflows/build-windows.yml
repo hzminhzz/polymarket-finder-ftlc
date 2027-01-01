@@ -35,7 +35,7 @@ jobs:
         run: |
           cmake -S chadcn -B chadcn/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DSHADCN_BUILD_EXAMPLES=OFF -DSHADCN_BUILD_TESTS=OFF -DSHADCN_BUILD_GALLERY=OFF
-          cmake --build chadcn/build --target shadcn_core shadcn_widgets -j 4
+          cmake --build chadcn/build --target shadcn_core shadcn_base shadcn_canvas -j 4
 
       - name: Build PolymarketFinder.exe (chadcn Qt6 Desktop App)
         shell: pwsh
