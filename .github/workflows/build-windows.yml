@@ -30,6 +30,18 @@ jobs:
       - name: Setup MSVC + Ninja
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Cache vcpkg packages (curl[http2,schannel], sqlite3, zlib)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.VCPKG_INSTALLATION_ROOT }}/installed/x64-windows
+          key: vcpkg-win64-curl-h2-schannel-sqlite3-zlib-v1
+
+      - name: Install native Windows HTTP/2 + TLS (Schannel) + SQLite3 + Zlib via vcpkg
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "curl[http2,schannel]:x64-windows" sqlite3:x64-windows zlib:x64-windows
+
       - name: Build chadcn SDK (native Qt6 widgets)
         shell: pwsh
         run: |
@@ -37,22 +49,53 @@ jobs:
             -DSHADCN_BUILD_EXAMPLES=OFF -DSHADCN_BUILD_TESTS=OFF -DSHADCN_BUILD_GALLERY=OFF
           cmake --build chadcn/build --target shadcn_core shadcn_base shadcn_canvas -j 4
 
-      - name: Build PolymarketFinder.exe (chadcn Qt6 Desktop App)
+      - name: Build PolymarketFinder.exe + Native pm_wallet_ftlc.exe
         shell: pwsh
         run: |
           cmake -S desktop -B desktop/build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DBUILD_PORTABLE_ENGINE=ON `
             -DCHADCN_ROOT="$PWD/chadcn" -DCHADCN_BUILD="$PWD/chadcn/build"
           cmake --build desktop/build -j 4
 
-      - name: Package Portable PolymarketFinder-win64.zip
+      - name: Package Portable PolymarketFinder-win64.zip (100% Local, Zero VPS)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/PolymarketFinder | Out-Null
           Copy-Item desktop/build/PolymarketFinder.exe dist/PolymarketFinder/
+          Copy-Item desktop/build/pm_wallet_ftlc.exe dist/PolymarketFinder/
+          Copy-Item desktop/build/*.dll dist/PolymarketFinder/ -ErrorAction SilentlyContinue
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin/*.dll" dist/PolymarketFinder/ -ErrorAction SilentlyContinue
           Copy-Item -Recurse config dist/PolymarketFinder/config
           windeployqt --release --no-translations --no-opengl-sw dist/PolymarketFinder/PolymarketFinder.exe
-          Compress-Archive -Path dist/PolymarketFinder/* -DestinationPath PolymarketFinder-win64.zip
+
+      - name: Live Windows Smoke Test (pm_wallet_ftlc.exe on Windows Schannel HTTP/2)
+        shell: pwsh
+        run: |
+          $exe = "$PWD/dist/PolymarketFinder/pm_wallet_ftlc.exe"
+          Write-Host "=== 1. Geoblock / Local IP check ==="
+          $geo = & $exe --geoblock
+          Write-Host $geo
+          if ($geo -notmatch '"ok":true') { throw "Geoblock check failed: $geo" }
+
+          Write-Host "=== 2. Live Gamma + CLOB Orderbooks check ==="
+          $clob = & $exe --clob-scan
+          Write-Host ($clob.Substring(0, [Math]::Min(350, $clob.Length)))
+          if ($clob -notmatch '"type":"clob_result"') { throw "CLOB scan failed" }
+
+          Write-Host "=== 3. Live Multi-Market Data API v2 Wallet Scan ==="
+          $res = & $exe --markets WEATHER --range MONTH --order PNL --top 20 --streams 24 --merge-vol 0 --db "$PWD/ci_test.sqlite" | Select-Object -Last 1
+          Write-Host ($res.Substring(0, [Math]::Min(450, $res.Length)))
+          $obj = $res | ConvertFrom-Json
+          if ($obj.type -ne "result") { throw "Expected result JSON" }
+          if ($obj.total_lb -le 0) { throw "Expected total_lb > 0, got $($obj.total_lb)" }
+          Write-Host "VERIFIED LIVE WINDOWS ENGINE: total_lb=$($obj.total_lb), t3=$($obj.t3_audited), pass4=$($obj.pass4), pass3=$($obj.pass3), rate_429=$($obj.rate_429), elapsed=$($obj.elapsed)s"
+
+      - name: Create Zip Archive
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/PolymarketFinder/* -DestinationPath PolymarketFinder-win64.zip -Force
 
       - name: Upload Portable Windows App Artifact
         uses: actions/upload-artifact@v4

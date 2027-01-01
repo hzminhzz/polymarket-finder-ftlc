@@ -26,6 +26,7 @@
 #include <QSpinBox>
 #include <QStandardItem>
 #include <QStandardItemModel>
+#include <QStandardPaths>
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
@@ -183,6 +184,9 @@ public:
         daemonBadge_ = new Badge("HTTP/2 Daemon: Starting...", mainW);
         daemonBadge_->setVariant(Variant::Outline);
         hdrRow->addWidget(daemonBadge_);
+        netBadge_ = new Badge("🌐 Local IP: Checking...", mainW);
+        netBadge_->setVariant(Variant::Outline);
+        hdrRow->addWidget(netBadge_);
         hdrRow->addStretch();
         mainLay->addLayout(hdrRow);
         toastAlert_ = new Alert(mainW);
@@ -479,8 +483,10 @@ private:
     void startDaemon() {
         daemon_ = new QProcess(this);
         const QString bin = findDaemonBinary();
-        const QString dbPath = QFileInfo(bin).absolutePath() + "/../data/wallet_finder_v11.sqlite";
-        QDir().mkpath(QFileInfo(dbPath).absolutePath());
+        QString dataDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        if (dataDir.isEmpty()) dataDir = QCoreApplication::applicationDirPath() + "/data";
+        QDir().mkpath(dataDir);
+        const QString dbPath = dataDir + "/wallet_finder_v11.sqlite";
         connect(daemon_, &QProcess::readyReadStandardOutput, this, &PolymarketWindow::onDaemonOutput);
         connect(daemon_, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int, QProcess::ExitStatus) {
             if (scanning_) {
@@ -559,11 +565,27 @@ private:
             if (err.error != QJsonParseError::NoError || !doc.isObject()) continue;
             QJsonObject o = doc.object();
             const QString typ = o["type"].toString();
-            if (typ == "ready" || typ == "cache_stats" || typ == "cache_clear") {
-                int cached = o["cached"].toInt();
-                int ram = o["ram"].toInt();
-                cacheLbl_->setText(QString("SQLite WAL: %1 bản ghi | RAM: %2").arg(cached).arg(ram));
+            if (typ == "ready" || typ == "cache_stats" || typ == "cache_clear" || typ == "geoblock") {
+                if (o.contains("cached")) {
+                    int cached = o["cached"].toInt();
+                    int ram = o["ram"].toInt();
+                    cacheLbl_->setText(QString("SQLite WAL: %1 bản ghi | RAM: %2").arg(cached).arg(ram));
+                }
+                if (o.contains("ip") && !o["ip"].toString().isEmpty()) {
+                    const QString ip = o["ip"].toString();
+                    const QString cc = o["country"].toString();
+                    const QString px = o["proxy"].toString();
+                    const bool blk = o["blocked"].toBool();
+                    QString lbl = QString("🌐 %1 (%2)%3%4")
+                        .arg(ip, cc.isEmpty() ? "??" : cc,
+                             px.isEmpty() ? "" : " • Proxy",
+                             blk ? " • Read-Only" : " • Local OK");
+                    netBadge_->setText(lbl);
+                    netBadge_->setVariant(blk ? Variant::Outline : Variant::Secondary);
+                }
                 if (typ == "cache_clear") showNotice("Đã xóa Cache", "SQLite WAL + RAM cache đã về 0.");
+            } else if (typ == "clob_result") {
+                handleClobResult(o);
             } else if (typ == "progress") {
                 progBar_->setValue(static_cast<int>(o["pct"].toDouble() * 100.0));
                 progLbl_->setText(o["msg"].toString());
@@ -746,23 +768,35 @@ private:
     }
 
     void runClobScanner() {
-        clobOut_->setPlainText("Đang chạy pm_scanner (8s) + scanner_core_ftlc...");
-        const QString base = QFileInfo(findDaemonBinary()).absolutePath();
-        auto* p = new QProcess(this);
-        connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, p, base](int, QProcess::ExitStatus) {
-            QString out = QString::fromUtf8(p->readAllStandardOutput());
-            p->deleteLater();
-            QProcess core;
-            core.start(base + "/scanner_core_ftlc", {base + "/../data/live_clob_desktop.bin"});
-            core.waitForFinished(10000);
-            clobOut_->setPlainText("=== pm_scanner ===\n" + out + "\n=== scanner_core_ftlc ===\n" + QString::fromUtf8(core.readAllStandardOutput()));
-        });
-        p->start(base + "/pm_scanner", {"--seconds", "8", "--out", base + "/../data/live_clob_desktop.bin"});
+        clobOut_->setPlainText("⚡ Đang quét trực tiếp Gamma API + CLOB Orderbooks từ mạng máy bạn...");
+        sendDaemonLine("CLOB_SCAN|20");
+    }
+
+    void handleClobResult(const QJsonObject& d) {
+        const double elapsed = d["elapsed"].toDouble();
+        const auto books = d["books"].toArray();
+        QStringList lines;
+        lines << QString("=== Live Polymarket CLOB Snapshot (%1 markets trong %2s — trực tiếp từ IP máy bạn) ===")
+                     .arg(books.size()).arg(QString::number(elapsed, 'f', 2));
+        lines << "";
+        for (const auto& v : books) {
+            QJsonObject b = v.toObject();
+            lines << QString("• %1").arg(b["question"].toString());
+            lines << QString("  Vol24h: %1 | Bid: %2 ($%3) | Ask: %4 ($%5) | Spread: %6 bps")
+                         .arg(fmtUsd(b["vol24"].toDouble()))
+                         .arg(QString::number(b["bid"].toDouble(), 'f', 3))
+                         .arg(QString::number(b["bid_depth"].toDouble(), 'f', 0))
+                         .arg(QString::number(b["ask"].toDouble(), 'f', 3))
+                         .arg(QString::number(b["ask_depth"].toDouble(), 'f', 0))
+                         .arg(QString::number(b["spread_bps"].toDouble(), 'f', 0));
+        }
+        clobOut_->setPlainText(lines.join("\n"));
     }
 
     Alert* toastAlert_ = nullptr;
     Tabs* tabs_ = nullptr;
     Badge* daemonBadge_ = nullptr;
+    Badge* netBadge_ = nullptr;
     Select* windowSel_ = nullptr;
     Select* rangeSel_ = nullptr;
     Select* orderSel_ = nullptr;
