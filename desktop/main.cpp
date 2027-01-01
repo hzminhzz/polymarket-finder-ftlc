@@ -7,12 +7,14 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
+#include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -23,11 +25,13 @@
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QStandardItem>
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QTimeZone>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -196,6 +200,7 @@ public:
         // Tabs
         tabs_ = new Tabs(Qt::Horizontal, mainW);
         (void)tabs_->addTab("wf", "🏆 Quét Ví Đa Thị Trường");
+        (void)tabs_->addTab("deep", "🔬 Deep Backtest & Entry DNA");
         (void)tabs_->addTab("viz", "📊 Phễu FTLC & Biểu Đồ");
         (void)tabs_->addTab("clob", "📡 Live CLOB Scanner");
 
@@ -304,6 +309,12 @@ public:
         barRow->addWidget(gateFilter_);
 
         barRow->addStretch();
+        auto* deepBtn = new Button("🔬 Soi Sâu & Backtest", &wfPage);
+        deepBtn->setVariant(Variant::Default);
+        deepBtn->setButtonSize(ButtonSize::Sm);
+        connect(deepBtn, &QPushButton::clicked, this, &PolymarketWindow::openSelectedDeepBacktest);
+        barRow->addWidget(deepBtn);
+
         auto* openBtn = new Button("🌐 Mở Polymarket ↗", &wfPage);
         openBtn->setVariant(Variant::Outline);
         openBtn->setButtonSize(ButtonSize::Sm);
@@ -336,7 +347,7 @@ public:
         table_->setSelectionBehavior(QAbstractItemView::SelectRows);
         table_->setSelectionMode(QAbstractItemView::SingleSelection);
         table_->horizontalHeader()->setStretchLastSection(true);
-        connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex&) { openSelectedProfile(); });
+        connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex&) { openSelectedDeepBacktest(); });
         wfLay->addWidget(table_, 1);
 
         // Collapsible Warnings Drawer
@@ -347,7 +358,146 @@ public:
         warnCollapsible_->setContentWidget(*warnText_);
         wfLay->addWidget(warnCollapsible_);
 
-        // -------- TAB 2: FTLC PIPELINE CANVAS + MARKET CHART --------
+        // -------- TAB 2: DEEP BACKTEST & ENTRY DNA (100% LOCAL EVENT-DRIVEN) --------
+        auto& deepPage = tabs_->addContent("deep");
+        auto* deepOuterLay = new QVBoxLayout(&deepPage);
+        deepOuterLay->setContentsMargins(0, 8, 0, 0);
+        auto* deepScroll = new QScrollArea(&deepPage);
+        deepScroll->setWidgetResizable(true);
+        deepScroll->setFrameShape(QFrame::NoFrame);
+        auto* deepInner = new QWidget(deepScroll);
+        auto* deepLay = new QVBoxLayout(deepInner);
+        deepLay->setContentsMargins(2, 2, 8, 8);
+        deepLay->setSpacing(10);
+
+        auto* dCtrlRow = new QHBoxLayout();
+        dCtrlRow->setSpacing(8);
+        deepAddrInput_ = new Input(deepInner);
+        deepAddrInput_->setPlaceholderText("0x... dán địa chỉ ví hoặc double-click từ Tab 1");
+        deepAddrInput_->setMinimumWidth(310);
+        dCtrlRow->addWidget(deepAddrInput_, 1);
+
+        deepLagSel_ = new Select(deepInner);
+        deepLagSel_->addItem("Lag: 0s (Tức thì)", 0);
+        deepLagSel_->addItem("Lag: 5m (300s)", 300);
+        deepLagSel_->addItem("Lag: 1h (3600s)", 3600);
+        deepLagSel_->setCurrentIndex(1);
+        dCtrlRow->addWidget(deepLagSel_);
+
+        deepSlipSpin_ = new QSpinBox(deepInner);
+        deepSlipSpin_->setRange(0, 500);
+        deepSlipSpin_->setValue(50);
+        deepSlipSpin_->setSuffix(" bps");
+        deepSlipSpin_->setToolTip("Trượt giá giả lập (basis points)");
+        dCtrlRow->addWidget(deepSlipSpin_);
+
+        deepStakeSpin_ = new QSpinBox(deepInner);
+        deepStakeSpin_->setRange(10, 10000);
+        deepStakeSpin_->setValue(100);
+        deepStakeSpin_->setSingleStep(50);
+        deepStakeSpin_->setPrefix("$");
+        deepStakeSpin_->setToolTip("Vốn cố định mỗi lệnh copy");
+        dCtrlRow->addWidget(deepStakeSpin_);
+
+        deepRunBtn_ = new Button("⚡ Chạy Backtest", deepInner);
+        deepRunBtn_->setVariant(Variant::Default);
+        connect(deepRunBtn_, &QPushButton::clicked, this, [this]() {
+            runDeepBacktest(deepAddrInput_->text().trimmed());
+        });
+        dCtrlRow->addWidget(deepRunBtn_);
+        deepLay->addLayout(dCtrlRow);
+
+        deepStatusLbl_ = new QLabel("Double-click bất kỳ ví nào ở Tab 1 hoặc dán địa chỉ 0x để chạy Event-Driven Copy-Lag Backtest + Entry DNA + Cluster ±15s.", deepInner);
+        deepStatusLbl_->setStyleSheet("color:#94a3b8;font-size:12px;");
+        deepLay->addWidget(deepStatusLbl_);
+
+        // 4 Institutional KPI Cards
+        auto* dKpiRow = new QHBoxLayout();
+        dKpiRow->setSpacing(10);
+        auto makeDeepKpi = [&](const QString& title, QLabel*& valLbl, QLabel*& subLbl) {
+            auto* c = new Card(deepInner);
+            c->setTitle(title);
+            valLbl = new QLabel("—", c);
+            valLbl->setStyleSheet("font-size:17px;font-weight:700;");
+            valLbl->setWordWrap(true);
+            subLbl = new QLabel("", c);
+            subLbl->setStyleSheet("color:#94a3b8;font-size:11px;");
+            subLbl->setWordWrap(true);
+            c->content().addWidget(valLbl);
+            c->content().addWidget(subLbl);
+            dKpiRow->addWidget(c, 1);
+        };
+        makeDeepKpi("🏆 Crème Tier & Role", dKpiTier_, dKpiStyle_);
+        makeDeepKpi("📈 Institutional Markout", dKpiMk_, dKpiPre_);
+        makeDeepKpi("⚡ Copy-Lag Backtest", dKpiCopy_, dKpiDecay_);
+        makeDeepKpi("🧬 Entry & Sizing DNA", dKpiSize_, dKpiTime_);
+        deepLay->addLayout(dKpiRow);
+
+        // Side-by-side Charts: Equity Curve + Entry Price Buckets
+        auto* dChartsRow = new QHBoxLayout();
+        dChartsRow->setSpacing(10);
+        deepEqCard_ = new Card(deepInner);
+        deepEqCard_->setTitle("📉 Đường cong Equity giả lập Copy-Trade ($)");
+        deepEqCard_->setDescription("So sánh thực tế sau độ trễ copy + trượt giá");
+        deepEqChart_ = new Chart(deepEqCard_);
+        deepEqChart_->setChartType(ChartType::Line);
+        deepEqChart_->setLegendVisible(true);
+        deepEqChart_->setMinimumHeight(210);
+        deepEqCard_->content().addWidget(deepEqChart_);
+        dChartsRow->addWidget(deepEqCard_, 3);
+
+        deepBktCard_ = new Card(deepInner);
+        deepBktCard_->setTitle("🎯 Phân bổ vùng giá vào lệnh (Entry Buckets)");
+        deepBktCard_->setDescription("<20¢ | 20–40¢ | 40–60¢ | 60–80¢ | >80¢");
+        deepBktChart_ = new Chart(deepBktCard_);
+        deepBktChart_->setChartType(ChartType::Bar);
+        deepBktChart_->setLegendVisible(false);
+        deepBktChart_->setMinimumHeight(210);
+        deepBktCard_->content().addWidget(deepBktChart_);
+        dChartsRow->addWidget(deepBktCard_, 2);
+        deepLay->addLayout(dChartsRow);
+
+        // Co-Timing Cluster Table (±15s)
+        auto* clusCard = new Card(deepInner);
+        clusCard->setTitle("🕸️ Cụm ví Co-Timing ±15s (Leader / Follower / Sybil Desk)");
+        clusCard->setDescription("Double-click ví liên đới để soi sâu tiếp — Δt > 0 nghĩa là ví đó khớp SAU ví mục tiêu");
+        deepClusModel_ = new QStandardItemModel(0, 6, this);
+        deepClusModel_->setHorizontalHeaderLabels({
+            "Vai trò", "Tên ví / Handle", "Co-Fills (±15s)", "Markets chung", "Độ trễ TB (Δt)", "Địa chỉ 0x"
+        });
+        deepClusTable_ = new DataTable(clusCard);
+        deepClusTable_->setSourceModel(deepClusModel_);
+        deepClusTable_->proxy().setSortRole(Qt::UserRole);
+        deepClusTable_->setSortingEnabled(true);
+        deepClusTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+        deepClusTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+        deepClusTable_->horizontalHeader()->setStretchLastSection(true);
+        deepClusTable_->setMinimumHeight(140);
+        deepClusTable_->setMaximumHeight(200);
+        connect(deepClusTable_, &QTableView::doubleClicked, this, [this](const QModelIndex& idx) {
+            if (!idx.isValid()) return;
+            auto src = deepClusTable_->proxy().mapToSource(idx);
+            QString peer = deepClusModel_->item(src.row(), 5)->text().trimmed();
+            if (peer.startsWith("0x")) runDeepBacktest(peer);
+        });
+        clusCard->content().addWidget(deepClusTable_);
+        deepLay->addWidget(clusCard);
+
+        // Event-Driven Trade Log
+        auto* logCard = new Card(deepInner);
+        logCard->setTitle("🧾 Nhật ký Event-Driven Replay (40 sự kiện mới nhất)");
+        deepLogOut_ = new QPlainTextEdit(logCard);
+        deepLogOut_->setReadOnly(true);
+        deepLogOut_->setMinimumHeight(150);
+        deepLogOut_->setMaximumHeight(220);
+        deepLogOut_->setPlainText("Chưa có dữ liệu backtest.");
+        logCard->content().addWidget(deepLogOut_);
+        deepLay->addWidget(logCard);
+
+        deepScroll->setWidget(deepInner);
+        deepOuterLay->addWidget(deepScroll);
+
+        // -------- TAB 3: FTLC PIPELINE CANVAS + MARKET CHART --------
         auto& vizPage = tabs_->addContent("viz");
         auto* vizLay = new QVBoxLayout(&vizPage);
         vizLay->setContentsMargins(0, 10, 0, 0);
@@ -586,6 +736,8 @@ private:
                 if (typ == "cache_clear") showNotice("Đã xóa Cache", "SQLite WAL + RAM cache đã về 0.");
             } else if (typ == "clob_result") {
                 handleClobResult(o);
+            } else if (typ == "deep_result") {
+                handleDeepResult(o);
             } else if (typ == "progress") {
                 progBar_->setValue(static_cast<int>(o["pct"].toDouble() * 100.0));
                 progLbl_->setText(o["msg"].toString());
@@ -767,6 +919,186 @@ private:
         (void)mktChart_->setSeries({s4, s3});
     }
 
+    void openSelectedDeepBacktest() {
+        auto idx = table_->currentIndex();
+        if (!idx.isValid()) {
+            showNotice("Chưa chọn ví", "Hãy chọn một ví trong bảng trước khi bấm Soi Sâu.");
+            return;
+        }
+        auto src = table_->proxy().mapToSource(idx);
+        QString addr = model_->item(src.row(), 11)->text().trimmed();
+        if (addr.isEmpty()) return;
+        tabs_->setCurrentValue("deep");
+        runDeepBacktest(addr);
+    }
+
+    void runDeepBacktest(const QString& addr) {
+        QString a = addr.trimmed();
+        if (!a.startsWith("0x") || a.size() < 10) {
+            showNotice("Địa chỉ không hợp lệ", "Vui lòng nhập địa chỉ ví 0x hợp lệ.");
+            return;
+        }
+        deepAddrInput_->setText(a);
+        const int lag = deepLagSel_->currentData().toInt();
+        const int slip = deepSlipSpin_->value();
+        const int stake = deepStakeSpin_->value();
+        deepRunBtn_->setEnabled(false);
+        deepStatusLbl_->setText(QString("⚡ Đang tải 1,500 sự kiện + price curves + REDEEMABLE_LOST + cụm ±15s cho %1...").arg(a));
+        sendDaemonLine(QString("DEEP_ANALYZE|%1|%2|%3|%4").arg(a).arg(lag).arg(slip).arg(stake));
+    }
+
+    void handleDeepResult(const QJsonObject& d) {
+        deepRunBtn_->setEnabled(true);
+        const QString addr = d["addr"].toString();
+        const double elapsed = d["elapsed"].toDouble();
+        const int evTotal = d["events_total"].toInt();
+        const int buys = d["buys"].toInt();
+        const int sells = d["sells"].toInt();
+        const int redeems = d["redeems"].toInt();
+
+        deepStatusLbl_->setText(
+            QString("✅ Hoàn tất phân tích %1 trong %2s — %3 sự kiện (%4 Buy | %5 Sell | %6 Redeem)")
+                .arg(addr).arg(QString::number(elapsed, 'f', 2))
+                .arg(evTotal).arg(buys).arg(sells).arg(redeems));
+
+        // Card 1: Tier, Role & Ghost Losses
+        const QString tier = d["creme_tier"].toString();
+        const QString role = d["role"].toString();
+        const QString style = d["style"].toString();
+        const int glCnt = d["ghost_loss_cnt"].toInt();
+        const double glUsd = d["ghost_loss_usd"].toDouble();
+        dKpiTier_->setText(QString("%1\n%2").arg(tier, role));
+        dKpiStyle_->setText(QString("Style: %1 | Ghost Loss: %2 kèo (-%3)")
+                                .arg(style).arg(glCnt).arg(fmtUsd(glUsd)));
+
+        // Card 2: Markout & Pre-Entry Drift
+        const double mk5 = d["mk5m_c"].toDouble();
+        const double mk1h = d["mk1h_c"].toDouble();
+        const double mk6h = d["mk6h_c"].toDouble();
+        const double mk24 = d["mk24h_c"].toDouble();
+        const double pre1h = d["pre1h_c"].toDouble();
+        const double pre24 = d["pre24h_c"].toDouble();
+        auto fmtC = [](double v) { return QString("%1%2¢").arg(v >= 0 ? "+" : "").arg(QString::number(v, 'f', 2)); };
+        dKpiMk_->setText(QString("+1h: %1 | +24h: %2").arg(fmtC(mk1h), fmtC(mk24)));
+        dKpiPre_->setText(QString("+5m: %1 | +6h: %2 | Drift -1h: %3 | -24h: %4")
+                              .arg(fmtC(mk5), fmtC(mk6h), fmtC(pre1h), fmtC(pre24)));
+
+        // Card 3: Copy-Lag Backtest
+        const double cPnl = d["copy_pnl"].toDouble();
+        const double cRoi = d["copy_roi"].toDouble();
+        const double cSharpe = d["copy_sharpe"].toDouble();
+        const double cWr = d["copy_winrate"].toDouble();
+        const double cPf = d["copy_pf"].toDouble();
+        const double cMdd = d["copy_mdd"].toDouble();
+        const double c5m = d["copy_5m_pnl"].toDouble();
+        const double c1h = d["copy_1h_pnl"].toDouble();
+        dKpiCopy_->setText(QString("%1 (ROI %2%)").arg(fmtUsd(cPnl), QString::number(cRoi, 'f', 1)));
+        dKpiDecay_->setText(QString("Sharpe %1 | WR %2% | PF %3 | MDD %4 | 5m:%5 vs 1h:%6")
+                                .arg(QString::number(cSharpe, 'f', 2))
+                                .arg(QString::number(cWr, 'f', 1))
+                                .arg(QString::number(cPf, 'f', 2))
+                                .arg(fmtUsd(cMdd), fmtUsd(c5m), fmtUsd(c1h)));
+
+        // Card 4: Entry & Sizing DNA
+        const double pyrPct = d["pyramid_pct"].toDouble();
+        const int pyrUp = d["pyramid_up"].toInt();
+        const int avgDn = d["avg_down"].toInt();
+        const int peakUtc = d["peak_utc"].toInt();
+        const double holdH = d["avg_hold_h"].toDouble();
+        const double medStake = d["med_stake"].toDouble();
+        dKpiSize_->setText(QString("Pyramid-Up: %1% (%2/%3)")
+                               .arg(QString::number(pyrPct, 'f', 0)).arg(pyrUp).arg(pyrUp + avgDn));
+        dKpiTime_->setText(QString("Peak UTC: %1:00 | Hold TB: %2h | Median Stake: %3")
+                               .arg(peakUtc, 2, 10, QChar('0'))
+                               .arg(QString::number(holdH, 'f', 1))
+                               .arg(fmtUsd(medStake)));
+
+        // Chart 1: Copy Equity Curve
+        const double wPnl = d["wallet_pnl"].toDouble();
+        const double wMdd = d["wallet_mdd"].toDouble();
+        deepEqCard_->setDescription(QString("Ví gốc Net PnL: %1 (MDD %2) | Copy Lag %3s, Slip %4 bps, Stake $%5")
+                                        .arg(fmtUsd(wPnl), fmtUsd(wMdd))
+                                        .arg(d["lag_sec"].toInt())
+                                        .arg(QString::number(d["slip_bps"].toDouble(), 'f', 0))
+                                        .arg(QString::number(d["copy_stake"].toDouble(), 'f', 0)));
+        const auto eqArr = d["eq_curve"].toArray();
+        QStringList eqLabels;
+        ChartSeries cSer;
+        cSer.name = "Copy-Sim Equity ($)";
+        cSer.colour = Role::Chart1;
+        for (int i = 0; i < eqArr.size(); ++i) {
+            QJsonObject pt = eqArr[i].toObject();
+            eqLabels << QString::number(i + 1);
+            cSer.values.push_back(pt["c"].toDouble());
+        }
+        deepEqChart_->setLabels(eqLabels);
+        (void)deepEqChart_->setSeries({cSer});
+
+        // Chart 2: Entry Price Buckets
+        const auto bArr = d["buckets"].toArray();
+        QStringList bLabels = {"<20¢", "20-40¢", "40-60¢", "60-80¢", ">80¢"};
+        ChartSeries bSer;
+        bSer.name = "Số lệnh BUY";
+        bSer.colour = Role::Chart2;
+        QStringList mkParts;
+        for (int i = 0; i < 5; ++i) {
+            QJsonObject bo = (i < bArr.size()) ? bArr[i].toObject() : QJsonObject{};
+            bSer.values.push_back(bo["cnt"].toDouble());
+            if (bo["cnt"].toInt() > 0) {
+                mkParts << QString("%1:%2").arg(bLabels[i], fmtC(bo["mk1h_c"].toDouble()));
+            }
+        }
+        deepBktCard_->setDescription(mkParts.isEmpty() ? "Chưa có lệnh BUY" : ("Markout +1h: " + mkParts.join(" | ")));
+        deepBktChart_->setLabels(bLabels);
+        (void)deepBktChart_->setSeries({bSer});
+
+        // Co-Timing Cluster Table
+        deepClusModel_->removeRows(0, deepClusModel_->rowCount());
+        const auto clArr = d["clusters"].toArray();
+        for (const auto& v : clArr) {
+            QJsonObject c = v.toObject();
+            QList<QStandardItem*> row;
+            auto mkStr = [](const QString& s) {
+                auto* it = new QStandardItem(s);
+                it->setEditable(false);
+                it->setData(s, Qt::UserRole);
+                return it;
+            };
+            auto mkNum = [](const QString& disp, double val) {
+                auto* it = new QStandardItem(disp);
+                it->setEditable(false);
+                it->setData(val, Qt::UserRole);
+                return it;
+            };
+            const double dt = c["avg_dt"].toDouble();
+            row << mkStr(c["role"].toString())
+                << mkStr(c["name"].toString())
+                << mkNum(QString::number(c["co_fills"].toInt()), c["co_fills"].toDouble())
+                << mkNum(QString::number(c["mkts"].toInt()), c["mkts"].toDouble())
+                << mkNum(QString("%1%2s").arg(dt >= 0 ? "+" : "").arg(QString::number(dt, 'f', 1)), dt)
+                << mkStr(c["addr"].toString());
+            deepClusModel_->appendRow(row);
+        }
+        deepClusTable_->resizeColumnsToContents();
+
+        // Event-Driven Log
+        const auto lgArr = d["logs"].toArray();
+        QStringList logLines;
+        for (const auto& v : lgArr) {
+            QJsonObject l = v.toObject();
+            const qint64 ts = static_cast<qint64>(l["ts"].toDouble());
+            QString tStr = QDateTime::fromSecsSinceEpoch(ts, QTimeZone::utc()).toString("MM-dd HH:mm");
+            logLines << QString("[%1 UTC] %2 @ %3¢ | Size %4 | Mk+1h %5 | CopyPnL %6 | %7")
+                            .arg(tStr, l["act"].toString().leftJustified(6))
+                            .arg(QString::number(l["px"].toDouble() * 100.0, 'f', 1), 4)
+                            .arg(fmtUsd(l["usdc"].toDouble()), 9)
+                            .arg(fmtC(l["mk1h_c"].toDouble()), 7)
+                            .arg(fmtUsd(l["cpnl"].toDouble()), 8)
+                            .arg(l["title"].toString());
+        }
+        deepLogOut_->setPlainText(logLines.isEmpty() ? "Không có sự kiện." : logLines.join("\n"));
+    }
+
     void runClobScanner() {
         clobOut_->setPlainText("⚡ Đang quét trực tiếp Gamma API + CLOB Orderbooks từ mạng máy bạn...");
         sendDaemonLine("CLOB_SCAN|20");
@@ -819,6 +1151,22 @@ private:
     Canvas* funnelCanvas_ = nullptr;
     Chart* mktChart_ = nullptr;
     QPlainTextEdit* clobOut_ = nullptr;
+    // Tab 2: Deep Backtest & Entry DNA widgets
+    Input* deepAddrInput_ = nullptr;
+    Select* deepLagSel_ = nullptr;
+    QSpinBox* deepSlipSpin_ = nullptr;
+    QSpinBox* deepStakeSpin_ = nullptr;
+    Button* deepRunBtn_ = nullptr;
+    QLabel* deepStatusLbl_ = nullptr;
+    QLabel *dKpiTier_ = nullptr, *dKpiStyle_ = nullptr;
+    QLabel *dKpiMk_ = nullptr, *dKpiPre_ = nullptr;
+    QLabel *dKpiCopy_ = nullptr, *dKpiDecay_ = nullptr;
+    QLabel *dKpiSize_ = nullptr, *dKpiTime_ = nullptr;
+    Card *deepEqCard_ = nullptr, *deepBktCard_ = nullptr;
+    Chart *deepEqChart_ = nullptr, *deepBktChart_ = nullptr;
+    QStandardItemModel* deepClusModel_ = nullptr;
+    DataTable* deepClusTable_ = nullptr;
+    QPlainTextEdit* deepLogOut_ = nullptr;
 
     std::map<QString, Toggle*> mktToggles_;
     std::set<QString> selectedMkts_;

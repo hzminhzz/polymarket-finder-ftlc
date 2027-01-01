@@ -1222,16 +1222,26 @@ static void run_scan(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& ca
     // ==================== STAGE 4 (TIER 3): PARALLEL PAGINATION + OPEN + FTLC SOA EVAL ====================
     emit_progress(0.72, "⚡ Chặng 4: Kiểm toán sâu & FTLC SoA/pmgate (" + std::to_string(t3_list.size()) + " ví)...");
 
-    // Parallel open positions wave
+    // Parallel OPEN + REDEEMABLE_LOST (Anti-Ghost-Loss!) positions wave in 1 round-trip
     std::vector<std::string> op_urls, op_keys;
-    op_urls.reserve(t3_list.size());
-    op_keys.reserve(t3_list.size());
+    op_urls.reserve(t3_list.size() * 2);
+    op_keys.reserve(t3_list.size() * 2);
     for (const auto& tw : t3_list) {
         op_urls.push_back("https://data-api.polymarket.com/v2/positions?user=" + tw.lb.addr + "&status=OPEN&limit=200");
         op_keys.push_back("op200_v11:" + tw.lb.addr);
     }
+    for (const auto& tw : t3_list) {
+        op_urls.push_back("https://data-api.polymarket.com/v2/positions?user=" + tw.lb.addr + "&status=REDEEMABLE_LOST&limit=200");
+        op_keys.push_back("rl200_v12:" + tw.lb.addr);
+    }
     std::vector<std::string> op_bodies;
     http.batch_get(op_urls, op_keys, &cache, now_ts, sp.streams, op_bodies);
+    for (size_t i = 0; i < t3_list.size(); ++i) {
+        size_t rl_idx = t3_list.size() + i;
+        if (rl_idx < op_bodies.size() && !op_bodies[rl_idx].empty()) {
+            t3_list[i].closed_pages.push_back(std::move(op_bodies[rl_idx]));
+        }
+    }
 
     // Parallel batched closed-position pagination (up to 7 extra pages = 800 closed positions per wallet)
     for (int pg = 1; pg <= 2; ++pg) {
@@ -1323,13 +1333,16 @@ static void run_scan(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& ca
         double bucket_pnl[6] = {0, 0, 0, 0, 0, 0};
         bool bucket_act[6] = {false, false, false, false, false, false};
 
+        std::unordered_set<std::string> seen_pos_toks;
+        seen_pos_toks.reserve(512);
         for (const auto& pg : tw.closed_pages) {
             jscan::parse_data_array(pg, [&](std::string_view body, size_t& p) {
-                double total_size = 0.0, avg_price = 0.5, total_cost = 0.0, rpnl = 0.0, cur_price = 0.0;
+                double total_size = 0.0, avg_price = 0.5, total_cost = 0.0, rpnl = 0.0, tpnl = 0.0, cur_price = 0.0;
+                bool has_tpnl = false;
                 int64_t ts = 0;
                 bool redeemable = false;
                 int oi = 0;
-                std::string_view title, ev_slug, cid;
+                std::string_view title, ev_slug, cid, tok_id;
                 while (p < body.size()) {
                     jscan::skip_ws(body, p);
                     if (p >= body.size() || body[p] == '}') { ++p; break; }
@@ -1342,6 +1355,7 @@ static void run_scan(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& ca
                     else if (k == "avg_price") avg_price = jscan::read_num(body, p, 0.5);
                     else if (k == "total_cost_usdc") total_cost = jscan::read_num(body, p);
                     else if (k == "realized_pnl") rpnl = jscan::read_num(body, p);
+                    else if (k == "total_pnl") { tpnl = jscan::read_num(body, p); has_tpnl = true; }
                     else if (k == "current_price") cur_price = jscan::read_num(body, p);
                     else if (k == "last_event_at") ts = static_cast<int64_t>(jscan::read_num(body, p));
                     else if (k == "redeemable") redeemable = jscan::read_bool(body, p);
@@ -1349,9 +1363,13 @@ static void run_scan(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& ca
                     else if (k == "title") title = jscan::read_str(body, p);
                     else if (k == "event_slug") ev_slug = jscan::read_str(body, p);
                     else if (k == "condition_id") cid = jscan::read_str(body, p);
+                    else if (k == "token_id") tok_id = jscan::read_str(body, p);
                     else jscan::skip_val(body, p);
                 }
                 if (ts < cut_win) return;
+                if (!tok_id.empty() && !seen_pos_toks.insert(std::string(tok_id)).second) return;
+                // Anti-Ghost-Loss: REDEEMABLE_LOST keeps realized_pnl=0 while total_pnl holds the true -100% loss
+                if (redeemable && cur_price <= 0.01 && has_tpnl && tpnl < rpnl) rpnl = tpnl;
                 double cost = std::max(total_cost, total_size * avg_price);
                 if (cost < 0.5) return;
 
@@ -1742,6 +1760,8 @@ static void run_clob_scan(int limit, Http2Reactor& http) {
     std::fflush(stdout);
 }
 
+#include "pm_deep_backtest.hpp"
+
 int main(int argc, char** argv) {
     DynLibs lib;
     if (!lib.init()) {
@@ -1754,12 +1774,20 @@ int main(int argc, char** argv) {
     bool daemon = false;
     bool only_geoblock = false;
     bool only_clob = false;
+    std::string analyze_addr;
+    int analyze_lag = 300;
+    double analyze_slip = 50.0;
+    double analyze_stake = 100.0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--daemon") daemon = true;
         else if (a == "--geoblock") only_geoblock = true;
         else if (a == "--clob-scan") only_clob = true;
+        else if (a == "--analyze" && i + 1 < argc) analyze_addr = argv[++i];
+        else if (a == "--lag" && i + 1 < argc) analyze_lag = std::atoi(argv[++i]);
+        else if (a == "--slip" && i + 1 < argc) analyze_slip = std::atof(argv[++i]);
+        else if (a == "--stake" && i + 1 < argc) analyze_stake = std::atof(argv[++i]);
         else if ((a == "--markets" || a == "--category") && i + 1 < argc) sp.markets = split_csv(argv[++i]);
         else if (a == "--range" && i + 1 < argc) sp.range = argv[++i];
         else if (a == "--order" && i + 1 < argc) sp.order = argv[++i];
@@ -1788,6 +1816,10 @@ int main(int argc, char** argv) {
     }
     if (only_clob) {
         run_clob_scan(20, http);
+        return 0;
+    }
+    if (!analyze_addr.empty()) {
+        run_deep_analyze(analyze_addr, analyze_lag, analyze_slip, analyze_stake, http, cache);
         return 0;
     }
 
@@ -1830,6 +1862,24 @@ int main(int argc, char** argv) {
         if (line.rfind("CLOB_SCAN|", 0) == 0) {
             int lim = std::atoi(line.c_str() + 10);
             run_clob_scan(lim > 0 ? lim : 20, http);
+            continue;
+        }
+        // DEEP_ANALYZE|<addr>|<lag_sec>|<slip_bps>|<copy_stake>
+        if (line.rfind("DEEP_ANALYZE|", 0) == 0) {
+            std::vector<std::string> parts;
+            size_t p = 0;
+            while (p <= line.size()) {
+                size_t b = line.find('|', p);
+                parts.push_back(b == std::string::npos ? line.substr(p) : line.substr(p, b - p));
+                if (b == std::string::npos) break;
+                p = b + 1;
+            }
+            if (parts.size() >= 2 && !parts[1].empty()) {
+                int lag_s = (parts.size() >= 3) ? std::atoi(parts[2].c_str()) : 300;
+                double slip_b = (parts.size() >= 4) ? std::atof(parts[3].c_str()) : 50.0;
+                double stake_u = (parts.size() >= 5) ? std::atof(parts[4].c_str()) : 100.0;
+                run_deep_analyze(parts[1], lag_s, slip_b, stake_u, http, cache);
+            }
             continue;
         }
         // Parse lightweight scan command: SCAN|MARKETS|RANGE|ORDER|TOP|WINDOW|STREAMS|MERGE_VOL

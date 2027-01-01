@@ -92,6 +92,14 @@ jobs:
           if ($obj.total_lb -le 0) { throw "Expected total_lb > 0, got $($obj.total_lb)" }
           Write-Host "VERIFIED LIVE WINDOWS ENGINE: total_lb=$($obj.total_lb), t3=$($obj.t3_audited), pass4=$($obj.pass4), pass3=$($obj.pass3), rate_429=$($obj.rate_429), elapsed=$($obj.elapsed)s"
 
+          Write-Host "=== 4. Live Event-Driven Deep Backtest + Entry DNA + Cluster ±15s ==="
+          $deep = & $exe --db "$PWD/ci_test.sqlite" --analyze 0xeb1d1cd1b31070fb34b1d1de20d700f59c9959b0 --lag 300 --slip 50 --stake 100 | Select-Object -Last 1
+          Write-Host ($deep.Substring(0, [Math]::Min(450, $deep.Length)))
+          $dobj = $deep | ConvertFrom-Json
+          if ($dobj.type -ne "deep_result") { throw "Expected deep_result JSON" }
+          if ($dobj.events_total -le 0) { throw "Expected events_total > 0" }
+          Write-Host "VERIFIED LIVE WINDOWS DEEP BACKTEST: events=$($dobj.events_total), tier=$($dobj.creme_tier), style=$($dobj.style), role=$($dobj.role), ghost_losses=$($dobj.ghost_loss_cnt), copy_pnl=$($dobj.copy_pnl), clusters=$($dobj.clusters.Count)"
+
       - name: Create Zip Archive
         shell: pwsh
         run: |
