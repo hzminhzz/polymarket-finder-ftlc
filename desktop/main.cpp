@@ -2,7 +2,6 @@
 #include <shadcn/controls.hpp>
 #include <shadcn/data.hpp>
 #include <shadcn/navigation.hpp>
-#include <shadcn/feedback.hpp>
 #include <shadcn/canvas.hpp>
 
 #include <QApplication>
@@ -102,8 +101,6 @@ public:
         rootLay->setSpacing(0);
         setCentralWidget(root);
 
-        sonner_ = new Sonner(this);
-        sonner_->attachTo(*this, ToastPosition::BottomRight);
 
         // ==================== LEFT SIDEBAR ====================
         auto* sidebar = new QFrame(root);
@@ -188,6 +185,9 @@ public:
         hdrRow->addWidget(daemonBadge_);
         hdrRow->addStretch();
         mainLay->addLayout(hdrRow);
+        toastAlert_ = new Alert(mainW);
+        toastAlert_->setVisible(false);
+        mainLay->addWidget(toastAlert_);
 
         // Tabs
         tabs_ = new Tabs(Qt::Horizontal, mainW);
@@ -396,6 +396,13 @@ public:
         }
     }
 
+    void showNotice(const QString& title, const QString& desc) {
+        if (!toastAlert_) return;
+        toastAlert_->setTitle(title);
+        toastAlert_->setDescription(desc);
+        toastAlert_->setVisible(true);
+        QTimer::singleShot(4500, toastAlert_, [this]() { if (toastAlert_) toastAlert_->setVisible(false); });
+    }
     void triggerScanNow() { startScan(); }
     int runSelfTest() {
         // 1. Test 1366x768 laptop viewport fit
@@ -480,7 +487,7 @@ private:
                 scanning_ = false;
                 scanBtn_->setEnabled(true);
                 daemonBadge_->setText("Daemon: Restarting...");
-                sonner_->showToast("FTLC Daemon khởi động lại", "Tự động khôi phục kết nối HTTP/2.");
+                showNotice("FTLC Daemon khởi động lại", "Tự động khôi phục kết nối HTTP/2.");
                 QTimer::singleShot(300, this, &PolymarketWindow::startDaemon);
             }
         });
@@ -503,7 +510,7 @@ private:
 
     void clearCache() {
         if (scanning_) {
-            sonner_->showToast("Đang quét", "Đợi quét xong rồi mới xóa cache.");
+            showNotice("Đang quét", "Đợi quét xong rồi mới xóa cache.");
             return;
         }
         sendDaemonLine("{\"cmd\":\"cache_clear\"}");
@@ -556,7 +563,7 @@ private:
                 int cached = o["cached"].toInt();
                 int ram = o["ram"].toInt();
                 cacheLbl_->setText(QString("SQLite WAL: %1 bản ghi | RAM: %2").arg(cached).arg(ram));
-                if (typ == "cache_clear") sonner_->showToast("Đã xóa Cache", "SQLite WAL + RAM cache đã về 0.");
+                if (typ == "cache_clear") showNotice("Đã xóa Cache", "SQLite WAL + RAM cache đã về 0.");
             } else if (typ == "progress") {
                 progBar_->setValue(static_cast<int>(o["pct"].toDouble() * 100.0));
                 progLbl_->setText(o["msg"].toString());
@@ -599,7 +606,7 @@ private:
         updateFunnelCanvas(totalLb, dropS1, dropT1, dropT2, t3, pass4, pass3);
         updateMarketChart();
 
-        sonner_->showToast("Quét hoàn tất!",
+        showNotice("Quét hoàn tất!",
             QString("%1 ví đạt 4/4 · %2 ví 3/4 trong %3s").arg(pass4).arg(pass3).arg(QString::number(elapsed, 'f', 2)));
     }
 
@@ -671,7 +678,7 @@ private:
         QString addr = currentSelectedAddr();
         if (addr.isEmpty()) return;
         QApplication::clipboard()->setText(addr);
-        sonner_->showToast("Đã copy địa chỉ 0x", addr);
+        showNotice("Đã copy địa chỉ 0x", addr);
     }
 
     void exportCsv() {
@@ -693,7 +700,7 @@ private:
                << "," << c["ex5_pct"].toDouble() << "," << c["pnl_30d"].toDouble() << ","
                << c["events"].toInt() << "," << c["addr"].toString() << "\n";
         }
-        sonner_->showToast("Đã xuất CSV", path);
+        showNotice("Đã xuất CSV", path);
     }
 
     void updateFunnelCanvas(int lb, int d1, int d2, int d3, int t3, int p4, int p3) {
@@ -753,7 +760,7 @@ private:
         p->start(base + "/pm_scanner", {"--seconds", "8", "--out", base + "/../data/live_clob_desktop.bin"});
     }
 
-    Sonner* sonner_ = nullptr;
+    Alert* toastAlert_ = nullptr;
     Tabs* tabs_ = nullptr;
     Badge* daemonBadge_ = nullptr;
     Select* windowSel_ = nullptr;
