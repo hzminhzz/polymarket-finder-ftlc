@@ -38,6 +38,22 @@ else()
     qt_add_executable(PolymarketFinder main.cpp)
 endif()
 
+if(MSVC)
+    # CRITICAL: Force UTF-8 source & execution charset on MSVC so Vietnamese literals never garble!
+    target_compile_options(PolymarketFinder PRIVATE /utf-8)
+endif()
+
+qt_add_resources(PolymarketFinder "app_fonts"
+    PREFIX "/"
+    FILES
+        fonts/BeVietnamPro-Regular.ttf
+        fonts/BeVietnamPro-Medium.ttf
+        fonts/BeVietnamPro-SemiBold.ttf
+        fonts/BeVietnamPro-Bold.ttf
+        fonts/OpenMono-SemiCondensed.ttf
+        fonts/OpenMono-SemiCondensedSemiBold.ttf
+)
+
 target_link_libraries(PolymarketFinder PRIVATE Qt6::Widgets ${CHADCN_LIBS})
 
 option(BUILD_PORTABLE_ENGINE "Build native C++23 pm_wallet_ftlc engine alongside desktop app" OFF)

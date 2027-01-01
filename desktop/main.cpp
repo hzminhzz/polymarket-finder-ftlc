@@ -14,6 +14,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontDatabase>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -45,6 +46,51 @@
 using namespace shadcn;
 
 namespace {
+
+QFont g_uiFont;
+QFont g_uiHeaderFont;
+QFont g_monoFont;
+
+void installAppFonts(QApplication& app) {
+    const char* uiPaths[] = {
+        ":/fonts/BeVietnamPro-Regular.ttf",
+        ":/fonts/BeVietnamPro-Medium.ttf",
+        ":/fonts/BeVietnamPro-SemiBold.ttf",
+        ":/fonts/BeVietnamPro-Bold.ttf"
+    };
+    const char* monoPaths[] = {
+        ":/fonts/OpenMono-SemiCondensed.ttf",
+        ":/fonts/OpenMono-SemiCondensedSemiBold.ttf"
+    };
+    QString uiFamily = QStringLiteral("Segoe UI");
+    for (const char* p : uiPaths) {
+        int id = QFontDatabase::addApplicationFont(QString::fromLatin1(p));
+        if (id >= 0) {
+            auto fams = QFontDatabase::applicationFontFamilies(id);
+            if (!fams.isEmpty()) uiFamily = fams.first();
+        }
+    }
+    QString monoFamily = QStringLiteral("Consolas");
+    for (const char* p : monoPaths) {
+        int id = QFontDatabase::addApplicationFont(QString::fromLatin1(p));
+        if (id >= 0) {
+            auto fams = QFontDatabase::applicationFontFamilies(id);
+            if (!fams.isEmpty()) monoFamily = fams.first();
+        }
+    }
+    g_uiFont = QFont(uiFamily, 10);
+    g_uiFont.setStyleStrategy(QFont::PreferAntialias);
+    g_uiFont.setHintingPreference(QFont::PreferDefaultHinting);
+    app.setFont(g_uiFont);
+
+    g_uiHeaderFont = QFont(uiFamily, 9);
+    g_uiHeaderFont.setWeight(QFont::DemiBold);
+    g_uiHeaderFont.setStyleStrategy(QFont::PreferAntialias);
+
+    g_monoFont = QFont(monoFamily, 9);
+    g_monoFont.setStyleStrategy(QFont::PreferAntialias);
+    g_monoFont.setHintingPreference(QFont::PreferDefaultHinting);
+}
 
 struct MarketMeta {
     const char* id;
@@ -347,7 +393,10 @@ public:
         table_->setSortingEnabled(true);
         table_->setSelectionBehavior(QAbstractItemView::SelectRows);
         table_->setSelectionMode(QAbstractItemView::SingleSelection);
+        table_->setFont(g_monoFont);
+        table_->horizontalHeader()->setFont(g_uiHeaderFont);
         table_->horizontalHeader()->setStretchLastSection(true);
+        table_->verticalHeader()->setDefaultSectionSize(32);
         connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex&) { openSelectedDeepBacktest(); });
         wfLay->addWidget(table_, 1);
 
@@ -355,6 +404,7 @@ public:
         warnCollapsible_ = new Collapsible("⚠️ Chi tiết lưới thiếu & cảnh báo", &wfPage);
         warnText_ = new QPlainTextEdit(&wfPage);
         warnText_->setReadOnly(true);
+        warnText_->setFont(g_monoFont);
         warnText_->setMaximumHeight(120);
         warnCollapsible_->setContentWidget(*warnText_);
         wfLay->addWidget(warnCollapsible_);
@@ -374,6 +424,7 @@ public:
         auto* dCtrlRow = new QHBoxLayout();
         dCtrlRow->setSpacing(8);
         deepAddrInput_ = new Input(deepInner);
+        deepAddrInput_->setFont(g_monoFont);
         deepAddrInput_->setPlaceholderText("0x... dán địa chỉ ví hoặc double-click từ Tab 1");
         deepAddrInput_->setMinimumWidth(310);
         dCtrlRow->addWidget(deepAddrInput_, 1);
@@ -472,7 +523,10 @@ public:
         deepClusTable_->setSortingEnabled(true);
         deepClusTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
         deepClusTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+        deepClusTable_->setFont(g_monoFont);
+        deepClusTable_->horizontalHeader()->setFont(g_uiHeaderFont);
         deepClusTable_->horizontalHeader()->setStretchLastSection(true);
+        deepClusTable_->verticalHeader()->setDefaultSectionSize(30);
         deepClusTable_->setMinimumHeight(140);
         deepClusTable_->setMaximumHeight(200);
         connect(deepClusTable_, &QTableView::doubleClicked, this, [this](const QModelIndex& idx) {
@@ -489,6 +543,7 @@ public:
         logCard->setTitle("🧾 Nhật ký Event-Driven Replay (40 sự kiện mới nhất)");
         deepLogOut_ = new QPlainTextEdit(logCard);
         deepLogOut_->setReadOnly(true);
+        deepLogOut_->setFont(g_monoFont);
         deepLogOut_->setMinimumHeight(150);
         deepLogOut_->setMaximumHeight(220);
         deepLogOut_->setPlainText("Chưa có dữ liệu backtest.");
@@ -533,6 +588,7 @@ public:
         clobBtn->setVariant(Variant::Default);
         clobOut_ = new QPlainTextEdit(&clobPage);
         clobOut_->setReadOnly(true);
+        clobOut_->setFont(g_monoFont);
         clobOut_->setPlainText("Sẵn sàng thu thập sổ lệnh CLOB v2 bằng pm_scanner + scanner_core_ftlc.");
         connect(clobBtn, &QPushButton::clicked, this, &PolymarketWindow::runClobScanner);
         clobLay->addWidget(clobBtn, 0, Qt::AlignLeft);
@@ -1215,6 +1271,7 @@ private:
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     shadcn::install(app, shadcn::Theme::neutral(shadcn::ColorMode::Dark));
+    installAppFonts(app);
 
     PolymarketWindow win;
     win.show();
