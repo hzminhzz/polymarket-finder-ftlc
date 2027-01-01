@@ -617,9 +617,15 @@ public:
     }
 
     ~PolymarketWindow() override {
-        if (daemon_ && daemon_->state() != QProcess::NotRunning) {
-            daemon_->terminate();
-            daemon_->waitForFinished(1000);
+        if (daemon_) {
+            daemon_->disconnect(this);
+            if (daemon_->state() != QProcess::NotRunning) {
+                daemon_->closeWriteChannel();
+                if (!daemon_->waitForFinished(500)) {
+                    daemon_->kill();
+                    daemon_->waitForFinished(500);
+                }
+            }
         }
     }
 
@@ -704,6 +710,16 @@ private:
     }
 
     void startDaemon() {
+        if (daemon_) {
+            daemon_->disconnect(this);
+            if (daemon_->state() != QProcess::NotRunning) {
+                daemon_->kill();
+                daemon_->waitForFinished(300);
+            }
+            daemon_->deleteLater();
+            daemon_ = nullptr;
+        }
+        buf_.clear();
         daemon_ = new QProcess(this);
         const QString bin = findDaemonBinary();
         QString dataDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
@@ -712,9 +728,13 @@ private:
         const QString dbPath = dataDir + "/wallet_finder_v11.sqlite";
         connect(daemon_, &QProcess::readyReadStandardOutput, this, &PolymarketWindow::onDaemonOutput);
         connect(daemon_, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int, QProcess::ExitStatus) {
+            if (scanWatchdog_) scanWatchdog_->stop();
+            if (deepWatchdog_) deepWatchdog_->stop();
+            if (deepRunBtn_) deepRunBtn_->setEnabled(true);
             if (scanning_) {
                 scanning_ = false;
                 scanBtn_->setEnabled(true);
+                if (cancelBtn_) cancelBtn_->setEnabled(false);
                 daemonBadge_->setText("Daemon: Restarting...");
                 showNotice("FTLC Daemon khởi động lại", "Tự động khôi phục kết nối HTTP/2.");
                 QTimer::singleShot(300, this, &PolymarketWindow::startDaemon);
@@ -1018,7 +1038,7 @@ private:
     }
 
     void updateMarketChart() {
-        QStringList labels = {"WEATHER", "POLITICS", "SPORTS", "CRYPTO", "ECONOMICS", "FINANCE", "TECH", "CULTURE", "MENTIONS"};
+        QStringList labels = {"OVERALL", "WEATHER", "POLITICS", "SPORTS", "CRYPTO", "ECONOMICS", "FINANCE", "TECH", "CULTURE", "MENTIONS"};
         std::map<QString, double> c4, c3;
         for (const auto& v : lastCandidates_) {
             QJsonObject o = v.toObject();
@@ -1050,6 +1070,10 @@ private:
     }
 
     void runDeepBacktest(const QString& addr) {
+        if (scanning_) {
+            showNotice("Đang quét Tab 1", "Vui lòng đợi Tab 1 quét xong hoặc bấm ⏹ Dừng trước khi chạy Deep Backtest.");
+            return;
+        }
         QString a = addr.trimmed();
         if (!a.startsWith("0x") || a.size() < 10) {
             showNotice("Địa chỉ không hợp lệ", "Vui lòng nhập địa chỉ ví 0x hợp lệ.");
@@ -1060,11 +1084,23 @@ private:
         const int slip = deepSlipSpin_->value();
         const int stake = deepStakeSpin_->value();
         deepRunBtn_->setEnabled(false);
+        if (!deepWatchdog_) {
+            deepWatchdog_ = new QTimer(this);
+            deepWatchdog_->setSingleShot(true);
+            connect(deepWatchdog_, &QTimer::timeout, this, [this]() {
+                if (deepRunBtn_ && !deepRunBtn_->isEnabled()) {
+                    deepRunBtn_->setEnabled(true);
+                    deepStatusLbl_->setText("⚠️ Quá thời gian chờ Deep Backtest (90s) — bấm Chạy Backtest để thử lại.");
+                }
+            });
+        }
+        deepWatchdog_->start(90000);
         deepStatusLbl_->setText(QString("⚡ Đang tải 1,500 sự kiện + price curves + REDEEMABLE_LOST + cụm ±15s cho %1...").arg(a));
         sendDaemonLine(QString("DEEP_ANALYZE|%1|%2|%3|%4").arg(a).arg(lag).arg(slip).arg(stake));
     }
 
     void handleDeepResult(const QJsonObject& d) {
+        if (deepWatchdog_) deepWatchdog_->stop();
         deepRunBtn_->setEnabled(true);
         const QString addr = d["addr"].toString();
         const double elapsed = d["elapsed"].toDouble();
@@ -1258,6 +1294,7 @@ private:
     Button* scanBtn_ = nullptr;
     Button* cancelBtn_ = nullptr;
     QTimer* scanWatchdog_ = nullptr;
+    QTimer* deepWatchdog_ = nullptr;
     Progress* progBar_ = nullptr;
     QLabel* progLbl_ = nullptr;
     QLabel *kPass4_ = nullptr, *kLbSub_ = nullptr, *kPass3_ = nullptr, *kT3Sub_ = nullptr;

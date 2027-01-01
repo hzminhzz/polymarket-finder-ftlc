@@ -811,6 +811,9 @@ struct Http2Reactor {
         std::string cache_key;
         int64_t ttl = -1;
         int64_t tag = 0;
+        StreamJob() = default;
+        StreamJob(std::string u, std::string ck, int64_t t, int64_t tg)
+            : url(std::move(u)), cache_key(std::move(ck)), ttl(t), tag(tg) {}
         int retries = 0;
         int retry_after_ms = 0;
         long http_code = 0;
@@ -1199,7 +1202,7 @@ struct ScanParams {
     bool merge_vol = true;
 };
 
-static void run_scan(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& cache) {
+[[maybe_unused]] static void run_scan(const ScanParams& sp, Http2Reactor& http, TwoLayerCache& cache) {
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
