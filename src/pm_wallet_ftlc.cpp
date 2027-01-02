@@ -22,12 +22,19 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#define PM_CPU_PAUSE() _mm_pause()
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+#define PM_CPU_PAUSE() __builtin_ia32_pause()
+#else
+#define PM_CPU_PAUSE() std::this_thread::yield()
+#endif
 
 // Persistent lock-free work-stealing thread pool (all physical cores, zero per-call allocs)
 struct WorkerPool {
     using Trampoline = void(*)(void*, size_t);
     std::vector<std::thread> workers;
-    std::mutex mtx;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
     Trampoline cur_fn = nullptr;
@@ -36,6 +43,7 @@ struct WorkerPool {
     std::atomic<size_t> next_idx{0};
     std::atomic<size_t> generation{0};
     std::atomic<size_t> active_workers{0};
+    std::mutex mtx;
     std::atomic<bool> stop{false};
 
     explicit WorkerPool(unsigned hw = 0) {
@@ -67,11 +75,7 @@ struct WorkerPool {
             int spin = 0;
             while (generation.load(std::memory_order_acquire) == my_gen && !stop.load(std::memory_order_relaxed) && spin < 2000) {
                 ++spin;
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
-                __builtin_ia32_pause();
-#else
-                std::this_thread::yield();
-#endif
+                PM_CPU_PAUSE();
             }
             if (generation.load(std::memory_order_acquire) == my_gen && !stop.load(std::memory_order_relaxed)) {
                 std::unique_lock<std::mutex> lk(mtx);
@@ -120,11 +124,7 @@ struct WorkerPool {
         int spin = 0;
         while (active_workers.load(std::memory_order_acquire) != 0 && spin < 4000) {
             ++spin;
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
-            __builtin_ia32_pause();
-#else
-            std::this_thread::yield();
-#endif
+            PM_CPU_PAUSE();
         }
         if (active_workers.load(std::memory_order_acquire) != 0) {
             std::unique_lock<std::mutex> lk(mtx);
@@ -437,6 +437,57 @@ struct DynLibs {
     static int uncompress(unsigned char* dst, unsigned long* dst_len, const unsigned char* src, unsigned long src_len) {
         return ::uncompress(dst, dst_len, src, src_len);
     }
+    static size_t zlib_compress_bound(size_t n) {
+#ifdef PM_USE_LIBDEFLATE
+        return libdeflate_zlib_compress_bound(nullptr, n);
+#else
+        return static_cast<size_t>(::compressBound(static_cast<unsigned long>(n)));
+#endif
+    }
+    static bool zlib_compress(unsigned char* dst, size_t dst_cap, const unsigned char* src, size_t src_len, int lvl, size_t* actual_out) {
+#ifdef PM_USE_LIBDEFLATE
+        (void)lvl;
+        struct TlsComp {
+            libdeflate_compressor* c = nullptr;
+            TlsComp() { c = libdeflate_alloc_compressor(1); }
+            ~TlsComp() { if (c) libdeflate_free_compressor(c); }
+        };
+        thread_local TlsComp tc;
+        if (tc.c) {
+            size_t sz = libdeflate_zlib_compress(tc.c, src, src_len, dst, dst_cap);
+            if (sz > 0) { *actual_out = sz; return true; }
+        }
+#endif
+        unsigned long out_len = static_cast<unsigned long>(dst_cap);
+        if (::compress2(dst, &out_len, src, static_cast<unsigned long>(src_len), lvl) == 0) {
+            *actual_out = static_cast<size_t>(out_len);
+            return true;
+        }
+        return false;
+    }
+    static bool zlib_uncompress(unsigned char* dst, size_t dst_cap, const unsigned char* src, size_t src_len, size_t* actual_out) {
+#ifdef PM_USE_LIBDEFLATE
+        struct TlsDecomp {
+            libdeflate_decompressor* d = nullptr;
+            TlsDecomp() { d = libdeflate_alloc_decompressor(); }
+            ~TlsDecomp() { if (d) libdeflate_free_decompressor(d); }
+        };
+        thread_local TlsDecomp td;
+        if (td.d) {
+            size_t actual = 0;
+            if (libdeflate_zlib_decompress(td.d, src, src_len, dst, dst_cap, &actual) == LIBDEFLATE_SUCCESS) {
+                *actual_out = actual;
+                return true;
+            }
+        }
+#endif
+        unsigned long out_len = static_cast<unsigned long>(dst_cap);
+        if (::uncompress(dst, &out_len, src, static_cast<unsigned long>(src_len)) == 0) {
+            *actual_out = static_cast<size_t>(out_len);
+            return true;
+        }
+        return false;
+    }
 };
 #else
 struct DynLibs {
@@ -485,10 +536,68 @@ struct DynLibs {
     const void* (*sqlite3_column_blob)(void*, int) = nullptr;
     int (*sqlite3_column_bytes)(void*, int) = nullptr;
 
-    // libz
+    // libz + optional SIMD libdeflate (3.5-4.5x faster RFC1950 zlib inflate/deflate)
+    void* ldef = nullptr;
     unsigned long (*compressBound)(unsigned long) = nullptr;
     int (*compress2)(unsigned char*, unsigned long*, const unsigned char*, unsigned long, int) = nullptr;
     int (*uncompress)(unsigned char*, unsigned long*, const unsigned char*, unsigned long) = nullptr;
+    void* (*ld_alloc_decomp)() = nullptr;
+    void (*ld_free_decomp)(void*) = nullptr;
+    int (*ld_zlib_decomp)(void*, const void*, size_t, void*, size_t, size_t*) = nullptr;
+    void* (*ld_alloc_comp)(int) = nullptr;
+    void (*ld_free_comp)(void*) = nullptr;
+    size_t (*ld_zlib_comp)(void*, const void*, size_t, void*, size_t) = nullptr;
+    size_t (*ld_zlib_bound)(void*, size_t) = nullptr;
+
+    size_t zlib_compress_bound(size_t n) const {
+        if (ld_zlib_bound) return ld_zlib_bound(nullptr, n);
+        return static_cast<size_t>(compressBound(static_cast<unsigned long>(n)));
+    }
+    bool zlib_compress(unsigned char* dst, size_t dst_cap, const unsigned char* src, size_t src_len, int lvl, size_t* actual_out) const {
+        if (ld_alloc_comp && ld_zlib_comp && ld_free_comp) {
+            struct TlsComp {
+                void* c = nullptr;
+                void (*free_fn)(void*) = nullptr;
+                TlsComp(void* (*alloc_fn)(int), void (*ff)(void*)) : free_fn(ff) { c = alloc_fn(1); }
+                ~TlsComp() { if (c && free_fn) free_fn(c); }
+            };
+            thread_local TlsComp tc(ld_alloc_comp, ld_free_comp);
+            if (tc.c) {
+                size_t sz = ld_zlib_comp(tc.c, src, src_len, dst, dst_cap);
+                if (sz > 0) { *actual_out = sz; return true; }
+            }
+        }
+        unsigned long out_len = static_cast<unsigned long>(dst_cap);
+        if (compress2(dst, &out_len, src, static_cast<unsigned long>(src_len), lvl) == 0) {
+            *actual_out = static_cast<size_t>(out_len);
+            return true;
+        }
+        return false;
+    }
+    bool zlib_uncompress(unsigned char* dst, size_t dst_cap, const unsigned char* src, size_t src_len, size_t* actual_out) const {
+        if (ld_alloc_decomp && ld_zlib_decomp && ld_free_decomp) {
+            struct TlsDecomp {
+                void* d = nullptr;
+                void (*free_fn)(void*) = nullptr;
+                TlsDecomp(void* (*alloc_fn)(), void (*ff)(void*)) : free_fn(ff) { d = alloc_fn(); }
+                ~TlsDecomp() { if (d && free_fn) free_fn(d); }
+            };
+            thread_local TlsDecomp td(ld_alloc_decomp, ld_free_decomp);
+            if (td.d) {
+                size_t actual = 0;
+                if (ld_zlib_decomp(td.d, src, src_len, dst, dst_cap, &actual) == 0) {
+                    *actual_out = actual;
+                    return true;
+                }
+            }
+        }
+        unsigned long out_len = static_cast<unsigned long>(dst_cap);
+        if (uncompress(dst, &out_len, src, static_cast<unsigned long>(src_len)) == 0) {
+            *actual_out = static_cast<size_t>(out_len);
+            return true;
+        }
+        return false;
+    }
 
     bool init() {
         lcurl = dlopen("libcurl.so.4", RTLD_NOW);
@@ -537,6 +646,17 @@ struct DynLibs {
         LOAD(lz, compress2);
         LOAD(lz, uncompress);
 #undef LOAD
+        ldef = dlopen("libdeflate.so.0", RTLD_NOW);
+        if (!ldef) ldef = dlopen("libdeflate.dll", RTLD_NOW);
+        if (ldef) {
+            ld_alloc_decomp = reinterpret_cast<decltype(ld_alloc_decomp)>(dlsym(ldef, "libdeflate_alloc_decompressor"));
+            ld_free_decomp  = reinterpret_cast<decltype(ld_free_decomp)>(dlsym(ldef, "libdeflate_free_decompressor"));
+            ld_zlib_decomp  = reinterpret_cast<decltype(ld_zlib_decomp)>(dlsym(ldef, "libdeflate_zlib_decompress"));
+            ld_alloc_comp   = reinterpret_cast<decltype(ld_alloc_comp)>(dlsym(ldef, "libdeflate_alloc_compressor"));
+            ld_free_comp    = reinterpret_cast<decltype(ld_free_comp)>(dlsym(ldef, "libdeflate_free_compressor"));
+            ld_zlib_comp    = reinterpret_cast<decltype(ld_zlib_comp)>(dlsym(ldef, "libdeflate_zlib_compress"));
+            ld_zlib_bound   = reinterpret_cast<decltype(ld_zlib_bound)>(dlsym(ldef, "libdeflate_zlib_compress_bound"));
+        }
         curl_global_init(3L); // CURL_GLOBAL_ALL
         return true;
     }
@@ -591,14 +711,17 @@ struct TwoLayerCache {
         uint32_t raw_len = 0;
         std::memcpy(&raw_len, blob, 4);
         if (raw_len >= 32u * 1024u * 1024u) return false;
-        out.resize(raw_len);
-        unsigned long dest_len = raw_len;
-        if (lib->uncompress(reinterpret_cast<unsigned char*>(out.data()), &dest_len,
-                            static_cast<const unsigned char*>(blob) + 4, static_cast<unsigned long>(blen - 4)) == 0) {
-            out.resize(dest_len);
-            return true;
-        }
-        return false;
+        bool ok = false;
+        out.resize_and_overwrite(raw_len, [&](char* dst, size_t cap) noexcept -> size_t {
+            size_t actual = 0;
+            if (lib->zlib_uncompress(reinterpret_cast<unsigned char*>(dst), cap,
+                                     static_cast<const unsigned char*>(blob) + 4, blen - 4, &actual)) {
+                ok = true;
+                return actual;
+            }
+            return 0;
+        });
+        return ok;
     }
 
     void ram_put_shared(const std::string& key, int64_t ts, std::shared_ptr<const std::string> raw) {
@@ -763,13 +886,13 @@ struct TwoLayerCache {
         if (db && stmt_put) {
             pm_pool().parallel_for(items.size(), [&](size_t i) {
                 const auto& v = items[i].second;
-                unsigned long bound = lib->compressBound(static_cast<unsigned long>(v.size()));
+                size_t bound = lib->zlib_compress_bound(v.size());
                 std::vector<unsigned char> buf(4 + bound);
                 uint32_t raw_len = static_cast<uint32_t>(v.size());
                 std::memcpy(buf.data(), &raw_len, 4);
-                unsigned long comp_len = bound;
-                if (lib->compress2(buf.data() + 4, &comp_len,
-                                   reinterpret_cast<const unsigned char*>(v.data()), static_cast<unsigned long>(v.size()), 1) == 0) {
+                size_t comp_len = 0;
+                if (lib->zlib_compress(buf.data() + 4, bound,
+                                       reinterpret_cast<const unsigned char*>(v.data()), v.size(), 1, &comp_len)) {
                     buf.resize(4 + comp_len);
                     comp_bufs[i] = std::move(buf);
                 }
@@ -2665,19 +2788,19 @@ int main(int argc, char** argv) {
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
-        if (line.find("\"cache_stats\"") != std::string::npos) {
+        if (line.contains("\"cache_stats\"")) {
             std::printf("{\"type\":\"cache_stats\",\"cached\":%lld,\"ram\":%zu}\n",
                         static_cast<long long>(cache.count()), cache.ram.size());
             std::fflush(stdout);
             continue;
         }
-        if (line.find("\"cache_clear\"") != std::string::npos) {
+        if (line.contains("\"cache_clear\"")) {
             cache.clear();
             std::printf("{\"type\":\"cache_clear\",\"ok\":true,\"cached\":0}\n");
             std::fflush(stdout);
             continue;
         }
-        if (line.find("\"geoblock\"") != std::string::npos) {
+        if (line.contains("\"geoblock\"")) {
             auto g = fetch_geoblock(http);
             std::printf("{\"type\":\"geoblock\",\"ok\":%s,\"ip\":\"%s\",\"country\":\"%s\",\"region\":\"%s\",\"blocked\":%s,\"proxy\":\"%s\"}\n",
                         g.ok ? "true" : "false", g.ip.c_str(), g.country.c_str(), g.region.c_str(),

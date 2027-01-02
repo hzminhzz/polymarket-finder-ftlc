@@ -635,11 +635,152 @@ static inline int count_unique_markets_30d(const std::vector<SlimPos>& rows, dou
     return static_cast<int>(seen.size());
 }
 
+// Compact zero-node open-addressing hash tables (eliminates MSVC STL per-key heap _List_node allocs!)
+static inline uint64_t flat_mix64(uint64_t x) noexcept {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= (x >> 31);
+    return x ? x : 1ULL;
+}
+
+struct FastSVHash {
+    size_t operator()(std::string_view sv) const noexcept {
+        uint64_t h = 0xcbf29ce484222325ULL ^ (sv.size() * 0x9e3779b97f4a7c15ULL);
+        const unsigned char* d = reinterpret_cast<const unsigned char*>(sv.data());
+        size_t n = sv.size();
+        while (n >= 8) {
+            uint64_t w;
+            std::memcpy(&w, d, 8);
+            h = (h ^ w) * 0x100000001b3ULL;
+            d += 8; n -= 8;
+        }
+        while (n--) h = (h ^ *d++) * 0x100000001b3ULL;
+        return static_cast<size_t>(flat_mix64(h));
+    }
+};
+
+template <typename K, typename V, typename Hash = FastSVHash>
+struct FlatMap {
+    struct Slot {
+        uint64_t h = 0;
+        K key{};
+        V val{};
+    };
+    std::vector<Slot> slots;
+    size_t mask = 0;
+    size_t sz = 0;
+
+    void reserve(size_t n) {
+        size_t need = (n * 8) / 5 + 8;
+        size_t cap = 16;
+        while (cap < need) cap <<= 1;
+        if (cap > slots.size()) rehash(cap);
+    }
+    void rehash(size_t new_cap) {
+        std::vector<Slot> old = std::move(slots);
+        slots.assign(new_cap, Slot{});
+        mask = new_cap - 1;
+        for (auto& sl : old) {
+            if (!sl.h) continue;
+            size_t idx = static_cast<size_t>(sl.h) & mask;
+            while (slots[idx].h) idx = (idx + 1) & mask;
+            slots[idx] = std::move(sl);
+        }
+    }
+    size_t size() const noexcept { return sz; }
+    bool empty() const noexcept { return sz == 0; }
+    V* find_ptr(const K& k) noexcept {
+        if (slots.empty()) return nullptr;
+        uint64_t h = flat_mix64(static_cast<uint64_t>(Hash{}(k)));
+        size_t idx = static_cast<size_t>(h) & mask;
+        for (;;) {
+            auto& sl = slots[idx];
+            if (!sl.h) return nullptr;
+            if (sl.h == h && sl.key == k) return &sl.val;
+            idx = (idx + 1) & mask;
+        }
+    }
+    const V* find_ptr(const K& k) const noexcept {
+        if (slots.empty()) return nullptr;
+        uint64_t h = flat_mix64(static_cast<uint64_t>(Hash{}(k)));
+        size_t idx = static_cast<size_t>(h) & mask;
+        for (;;) {
+            const auto& sl = slots[idx];
+            if (!sl.h) return nullptr;
+            if (sl.h == h && sl.key == k) return &sl.val;
+            idx = (idx + 1) & mask;
+        }
+    }
+    std::pair<V*, bool> emplace_or_get(const K& k, const V& v = V{}) {
+        if (slots.empty() || (sz + 1) * 8 >= slots.size() * 5) {
+            rehash(slots.empty() ? 32 : slots.size() * 2);
+        }
+        uint64_t h = flat_mix64(static_cast<uint64_t>(Hash{}(k)));
+        size_t idx = static_cast<size_t>(h) & mask;
+        for (;;) {
+            auto& sl = slots[idx];
+            if (!sl.h) {
+                sl.h = h; sl.key = k; sl.val = v;
+                ++sz;
+                return {&sl.val, true};
+            }
+            if (sl.h == h && sl.key == k) return {&sl.val, false};
+            idx = (idx + 1) & mask;
+        }
+    }
+    V& operator[](const K& k) { return *emplace_or_get(k).first; }
+};
+
+template <typename K, typename Hash = FastSVHash>
+struct FlatSet {
+    struct Slot {
+        uint64_t h = 0;
+        K key{};
+    };
+    std::vector<Slot> slots;
+    size_t mask = 0;
+    size_t sz = 0;
+
+    void reserve(size_t n) {
+        size_t need = (n * 8) / 5 + 8;
+        size_t cap = 16;
+        while (cap < need) cap <<= 1;
+        if (cap > slots.size()) rehash(cap);
+    }
+    void rehash(size_t new_cap) {
+        std::vector<Slot> old = std::move(slots);
+        slots.assign(new_cap, Slot{});
+        mask = new_cap - 1;
+        for (auto& sl : old) {
+            if (!sl.h) continue;
+            size_t idx = static_cast<size_t>(sl.h) & mask;
+            while (slots[idx].h) idx = (idx + 1) & mask;
+            slots[idx] = std::move(sl);
+        }
+    }
+    size_t size() const noexcept { return sz; }
+    bool insert(const K& k) {
+        if (slots.empty() || (sz + 1) * 8 >= slots.size() * 5) {
+            rehash(slots.empty() ? 32 : slots.size() * 2);
+        }
+        uint64_t h = flat_mix64(static_cast<uint64_t>(Hash{}(k)));
+        size_t idx = static_cast<size_t>(h) & mask;
+        for (;;) {
+            auto& sl = slots[idx];
+            if (!sl.h) {
+                sl.h = h; sl.key = k;
+                ++sz;
+                return true;
+            }
+            if (sl.h == h && sl.key == k) return false;
+            idx = (idx + 1) & mask;
+        }
+    }
+};
+
 struct LedgerRow {
-    PosStatus status = PS_OTHER;
     std::string_view condition_id;
     std::string_view token_id;
-    SmallLower outcome_norm;
     std::string event_cluster_id;
     double avg_price = 0.0;
     double total_pnl = 0.0;
@@ -650,6 +791,8 @@ struct LedgerRow {
     int buy_cnt = 0;
     int sell_cnt = 0;
     int split_merge_cnt = 0;
+    PosStatus status = PS_OTHER;
+    SmallLower outcome_norm;
     bool has_act_match = false;
     bool is_hold_expiry = false;
     bool is_hedged = false;
@@ -665,25 +808,25 @@ static inline std::vector<LedgerRow> build_ledger(
     if (raw_pos.empty()) return {};
 
     // 1. Zero-alloc dedup by PosStatus priority on token_id else (condition_id, outcome_norm)
-    struct DedupEntry { uint8_t prio; size_t idx; };
-    std::unordered_map<DedupKey, DedupEntry, DedupKeyHash> dmap;
-    dmap.reserve(raw_pos.size() * 2);
+    struct DedupEntry { size_t idx; uint8_t prio; };
+    FlatMap<DedupKey, DedupEntry, DedupKeyHash> dmap;
+    dmap.reserve(raw_pos.size());
     for (size_t i = 0; i < raw_pos.size(); ++i) {
         const auto& p = raw_pos[i];
         DedupKey dk = !p.token_id.empty()
             ? DedupKey{true, p.token_id, {}}
             : DedupKey{false, p.condition_id, p.outcome_norm.sv()};
         uint8_t pr = static_cast<uint8_t>(p.status);
-        auto [it, ins] = dmap.emplace(dk, DedupEntry{pr, i});
-        if (!ins && pr > it->second.prio) it->second = {pr, i};
+        auto [val, ins] = dmap.emplace_or_get(dk, DedupEntry{i, pr});
+        if (!ins && pr > val->prio) *val = {i, pr};
     }
 
-    // 2. Zero-alloc Activity aggregation (string_view keys!)
-    struct BuyAgg { double usdc = 0.0; int cnt = 0; double min_ts = -1.0; };
-    struct SellAgg { int cnt = 0; double max_ts = -1.0; };
-    std::unordered_map<std::string_view, BuyAgg> buy_map;
-    std::unordered_map<std::string_view, SellAgg> sell_map;
-    std::unordered_map<std::string_view, int> sm_map;
+    // 2. Zero-alloc Activity aggregation (FlatMap, 0 per-entry heap nodes!)
+    struct BuyAgg { double usdc = 0.0; double min_ts = -1.0; int cnt = 0; };
+    struct SellAgg { double max_ts = -1.0; int cnt = 0; };
+    FlatMap<std::string_view, BuyAgg> buy_map;
+    FlatMap<std::string_view, SellAgg> sell_map;
+    FlatMap<std::string_view, int> sm_map;
     buy_map.reserve(raw_act.size() / 2 + 16);
     sell_map.reserve(raw_act.size() / 4 + 16);
     for (const auto& a : raw_act) {
@@ -706,8 +849,9 @@ static inline std::vector<LedgerRow> build_ledger(
     std::vector<LedgerRow> rows;
     rows.reserve(dmap.size());
 
-    for (const auto& [dk, de] : dmap) {
-        const auto& p = raw_pos[de.idx];
+    for (const auto& sl : dmap.slots) {
+        if (!sl.h) continue;
+        const auto& p = raw_pos[sl.val.idx];
         LedgerRow r;
         r.status = p.status;
         r.condition_id = p.condition_id;
@@ -721,14 +865,11 @@ static inline std::vector<LedgerRow> build_ledger(
         double act_buy = 0.0;
         double first_buy_ts = -1.0, last_exit_ts = -1.0;
         if (!p.token_id.empty()) {
-            auto bi = buy_map.find(p.token_id);
-            if (bi != buy_map.end()) { act_buy = bi->second.usdc; r.buy_cnt = bi->second.cnt; first_buy_ts = bi->second.min_ts; }
-            auto si = sell_map.find(p.token_id);
-            if (si != sell_map.end()) { r.sell_cnt = si->second.cnt; last_exit_ts = si->second.max_ts; }
+            if (auto* bi = buy_map.find_ptr(p.token_id)) { act_buy = bi->usdc; r.buy_cnt = bi->cnt; first_buy_ts = bi->min_ts; }
+            if (auto* si = sell_map.find_ptr(p.token_id)) { r.sell_cnt = si->cnt; last_exit_ts = si->max_ts; }
         }
         if (!p.condition_id.empty()) {
-            auto smi = sm_map.find(p.condition_id);
-            if (smi != sm_map.end()) r.split_merge_cnt = smi->second;
+            if (auto* smi = sm_map.find_ptr(p.condition_id)) r.split_merge_cnt = *smi;
         }
 
         double pos_c = std::max(p.entry_cost, p.total_cost);
@@ -776,19 +917,18 @@ static inline std::vector<LedgerRow> build_ledger(
 
     // 3. Zero-alloc Hedged condition_id detection (first outcome + two_sided flag; no nested unordered_set!)
     struct CidOut { std::string_view first; bool two_sided = false; };
-    std::unordered_map<std::string_view, CidOut> cid_outcomes;
+    FlatMap<std::string_view, CidOut> cid_outcomes;
     cid_outcomes.reserve(rows.size());
     for (const auto& r : rows) {
         if (!r.condition_id.empty() && r.true_cost >= HEDGE_MIN_USDC) {
-            auto [it, ins] = cid_outcomes.emplace(r.condition_id, CidOut{r.outcome_norm.sv(), false});
-            if (!ins && it->second.first != r.outcome_norm.sv()) it->second.two_sided = true;
+            auto [co, ins] = cid_outcomes.emplace_or_get(r.condition_id, CidOut{r.outcome_norm.sv(), false});
+            if (!ins && co->first != r.outcome_norm.sv()) co->two_sided = true;
         }
     }
     for (auto& r : rows) {
         bool two_sided = false;
         if (!r.condition_id.empty()) {
-            auto it = cid_outcomes.find(r.condition_id);
-            if (it != cid_outcomes.end() && it->second.two_sided) two_sided = true;
+            if (auto* co = cid_outcomes.find_ptr(r.condition_id); co && co->two_sided) two_sided = true;
         }
         r.is_hedged = two_sided || (r.split_merge_cnt > 0);
     }
@@ -1323,7 +1463,7 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         std::vector<SlimPos> settled_all;
         std::vector<SlimPos> open_all;
         std::vector<SlimAct> act_all;
-        std::unordered_set<std::string_view> seen_m30;
+        FlatSet<std::string_view> seen_m30;
         bool sells_complete = true;
     };
     std::vector<T2State> t2_states(t1_pass.size());
@@ -1346,23 +1486,25 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         size_t tot_st = 0;
         for (int s = 0; s < 4; ++s) tot_st += st_rows[s].size();
 
-        std::unordered_map<DedupKey, std::pair<uint8_t, const SlimPos*>, DedupKeyHash> dmap;
-        dmap.reserve(tot_st * 2 + 16);
+        struct S3Dedup { const SlimPos* ptr; uint8_t prio; };
+        FlatMap<DedupKey, S3Dedup, DedupKeyHash> dmap;
+        dmap.reserve(tot_st + 16);
         for (int s = 0; s < 4; ++s) {
             uint8_t pr = static_cast<uint8_t>(SETTLED_STATUS_ENUM[s]);
             for (const auto& p : st_rows[s]) {
                 DedupKey dk = !p.token_id.empty()
                     ? DedupKey{true, p.token_id, {}}
                     : DedupKey{false, p.condition_id, p.outcome_norm.sv()};
-                auto [it, ins] = dmap.emplace(dk, std::pair<uint8_t, const SlimPos*>{pr, &p});
-                if (!ins && pr > it->second.first) it->second = {pr, &p};
+                auto [val, ins] = dmap.emplace_or_get(dk, S3Dedup{&p, pr});
+                if (!ins && pr > val->prio) *val = {&p, pr};
             }
         }
-        std::unordered_set<std::string_view> m30_u;
+        FlatSet<std::string_view> m30_u;
         m30_u.reserve(dmap.size());
         double net_pnl = 0.0;
-        for (const auto& [k, prp] : dmap) {
-            const SlimPos* p = prp.second;
+        for (const auto& sl : dmap.slots) {
+            if (!sl.h) continue;
+            const SlimPos* p = sl.val.ptr;
             net_pnl += p->realized_pnl + (p->has_unrealized ? p->unrealized_pnl : 0.0);
             if (p->status != PS_OPEN && p->last_event_at > 0.0 && p->last_event_at >= cut_30d) {
                 if (!p->condition_id.empty()) m30_u.insert(p->condition_id);

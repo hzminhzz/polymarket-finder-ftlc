@@ -35,12 +35,12 @@ jobs:
         with:
           path: |
             ${{ env.VCPKG_INSTALLATION_ROOT }}/installed/x64-windows
-          key: vcpkg-win64-curl-h2-schannel-sqlite3-zlib-v1
+          key: vcpkg-win64-curl-h2-schannel-sqlite3-libdeflate-mimalloc-v2
 
       - name: Install native Windows HTTP/2 + TLS (Schannel) + SQLite3 + Zlib via vcpkg
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "curl[http2]:x64-windows" sqlite3:x64-windows zlib:x64-windows
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "curl[http2]:x64-windows" sqlite3:x64-windows zlib:x64-windows libdeflate:x64-windows mimalloc:x64-windows
 
       - name: Cache chadcn SDK build
         id: cache-chadcn
@@ -107,6 +107,14 @@ jobs:
           if ($dobj.type -ne "deep_result") { throw "Expected deep_result JSON" }
           if ($dobj.events_total -le 0) { throw "Expected events_total > 0" }
           Write-Host "VERIFIED LIVE WINDOWS DEEP BACKTEST: events=$($dobj.events_total), tier=$($dobj.creme_tier), style=$($dobj.style), role=$($dobj.role), ghost_losses=$($dobj.ghost_loss_cnt), copy_pnl=$($dobj.copy_pnl), clusters=$($dobj.clusters.Count)"
+
+          Write-Host "=== 5. Native Windows .exe Performance Benchmark (TRUE_COLD vs WITH_RAM) ==="
+          $env:PM_NO_RAM_CACHE = "1"
+          $tcDeep = & $exe --db "$PWD/ci_test.sqlite" --analyze 0xeb1d1cd1b31070fb34b1d1de20d700f59c9959b0 --lag 300 --slip 50 --stake 100 | Select-Object -Last 1 | ConvertFrom-Json
+          $tcScan = & $exe --markets WEATHER --range MONTH --order PNL --top 20 --streams 24 --merge-vol 0 --db "$PWD/ci_test.sqlite" | Select-Object -Last 1 | ConvertFrom-Json
+          Remove-Item Env:PM_NO_RAM_CACHE -ErrorAction SilentlyContinue
+          $wDeep  = & $exe --db "$PWD/ci_test.sqlite" --analyze 0xeb1d1cd1b31070fb34b1d1de20d700f59c9959b0 --lag 300 --slip 50 --stake 100 | Select-Object -Last 1 | ConvertFrom-Json
+          Write-Host ("WINDOWS NATIVE BENCH: TRUE_COLD_DEEP={0:N2}ms, WARM_DEEP={1:N2}ms, TRUE_COLD_SCAN={2:N3}s (incl live LB)" -f ($tcDeep.elapsed * 1000), ($wDeep.elapsed * 1000), $tcScan.elapsed)
 
       - name: Create Zip Archive
         shell: pwsh

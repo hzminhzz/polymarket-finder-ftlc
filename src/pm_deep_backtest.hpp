@@ -149,7 +149,7 @@ static void run_deep_analyze(
     double ghost_loss_usd = 0.0;
     int ghost_loss_cnt = 0;
     std::unordered_map<std::string, double> cur_token_px;
-    if (pos_bodies.size() >= 1 && pos_bodies[0] && !pos_bodies[0]->empty()) {
+    if (!pos_bodies.empty() && pos_bodies[0] && !pos_bodies[0]->empty()) {
         jscan::parse_data_array(*pos_bodies[0], [&](std::string_view b, size_t& p) {
             double cost = 0.0, sz = 0.0, ap = 0.0;
             std::string tok;

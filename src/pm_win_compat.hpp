@@ -29,6 +29,12 @@
 #include <curl/curl.h>
 #include <sqlite3.h>
 #include <zlib.h>
+#ifdef PM_USE_LIBDEFLATE
+#include <libdeflate.h>
+#endif
+#ifdef PM_USE_MIMALLOC
+#include <mimalloc-new-delete.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
