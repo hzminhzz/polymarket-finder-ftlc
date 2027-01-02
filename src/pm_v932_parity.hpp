@@ -80,14 +80,89 @@ static inline std::string trim_sv(std::string_view s) {
     return std::string(trim_view(s));
 }
 
-static inline int status_priority(const std::string& st) {
-    if (st == "CLOSED") return 5;
-    if (st == "REDEEMABLE_LOST") return 4;
-    if (st == "REDEEMABLE") return 3;
-    if (st == "MERGEABLE") return 2;
-    if (st == "OPEN") return 1;
-    return 0;
+enum PosStatus : uint8_t {
+    PS_OTHER = 0,
+    PS_OPEN = 1,
+    PS_MERGEABLE = 2,
+    PS_REDEEMABLE = 3,
+    PS_REDEEMABLE_LOST = 4,
+    PS_CLOSED = 5
+};
+static constexpr PosStatus SETTLED_STATUS_ENUM[4] = {
+    PS_CLOSED, PS_REDEEMABLE, PS_REDEEMABLE_LOST, PS_MERGEABLE
+};
+enum ActType : uint8_t { AT_OTHER = 0, AT_TRADE = 1, AT_SPLIT = 2, AT_MERGE = 3 };
+enum ActSide : uint8_t { AS_OTHER = 0, AS_BUY = 1, AS_SELL = 2 };
+
+static inline bool ascii_ieq(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'a' && ca <= 'z') ca -= 32;
+        if (cb >= 'a' && cb <= 'z') cb -= 32;
+        if (ca != cb) return false;
+    }
+    return true;
 }
+
+static inline PosStatus parse_pos_status(std::string_view s) {
+    switch (s.size()) {
+        case 4: return ascii_ieq(s, "OPEN") ? PS_OPEN : PS_OTHER;
+        case 6: return ascii_ieq(s, "CLOSED") ? PS_CLOSED : PS_OTHER;
+        case 9: return ascii_ieq(s, "MERGEABLE") ? PS_MERGEABLE : PS_OTHER;
+        case 10: return ascii_ieq(s, "REDEEMABLE") ? PS_REDEEMABLE : PS_OTHER;
+        case 15: return ascii_ieq(s, "REDEEMABLE_LOST") ? PS_REDEEMABLE_LOST : PS_OTHER;
+        default: return PS_OTHER;
+    }
+}
+
+static inline ActType parse_act_type(std::string_view s) {
+    if (s.size() == 5) {
+        unsigned char c0 = static_cast<unsigned char>(s[0]) & ~0x20u;
+        if (c0 == 'T' && ascii_ieq(s, "TRADE")) return AT_TRADE;
+        if (c0 == 'S' && ascii_ieq(s, "SPLIT")) return AT_SPLIT;
+        if (c0 == 'M' && ascii_ieq(s, "MERGE")) return AT_MERGE;
+    }
+    return AT_OTHER;
+}
+
+static inline ActSide parse_act_side(std::string_view s) {
+    if (s.size() == 3 && ascii_ieq(s, "BUY")) return AS_BUY;
+    if (s.size() == 4 && ascii_ieq(s, "SELL")) return AS_SELL;
+    return AS_OTHER;
+}
+
+struct SmallLower {
+    char buf[24];
+    uint8_t len = 0;
+    void assign(std::string_view v) {
+        const size_t n = v.size() < 24 ? v.size() : 24;
+        len = static_cast<uint8_t>(n);
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(v[i]);
+            buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c);
+        }
+    }
+    bool empty() const { return len == 0; }
+    std::string_view sv() const { return std::string_view(buf, len); }
+};
+
+struct DedupKey {
+    bool is_tk;
+    std::string_view k1;
+    std::string_view k2;
+    bool operator==(const DedupKey& o) const noexcept {
+        return is_tk == o.is_tk && k1 == o.k1 && k2 == o.k2;
+    }
+};
+struct DedupKeyHash {
+    size_t operator()(const DedupKey& d) const noexcept {
+        size_t h = std::hash<std::string_view>{}(d.k1) ^ (d.is_tk ? 0x9e3779b97f4a7c15ULL : 0ULL);
+        if (!d.is_tk) h ^= std::hash<std::string_view>{}(d.k2) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
 
 static inline bool parse_uint_digits(const char* p, size_t n, int& out) {
     int v = 0;
@@ -231,29 +306,29 @@ static inline double calc_median(std::vector<double> v) {
 }
 
 struct SlimPos {
-    std::string status;
-    std::string condition_id;
-    std::string token_id;
-    std::string event_id;
-    std::string event_slug;
-    std::string outcome_norm;
+    std::string_view condition_id;
+    std::string_view token_id;
+    std::string_view event_id;
+    std::string_view event_slug;
+    SmallLower outcome_norm;
+    PosStatus status = PS_OTHER;
+    bool has_unrealized = false;
     double avg_price = 0.0;
     double total_size = 0.0;
     double entry_cost = 0.0;
     double total_cost = 0.0;
     double realized_pnl = 0.0;
     double unrealized_pnl = 0.0;
-    bool has_unrealized = false;
     double current_value = 0.0;
     double first_entry_at = -1.0;
     double last_event_at = -1.0;
 };
 
 struct SlimAct {
-    std::string type;
-    std::string side;
-    std::string token_id;
-    std::string condition_id;
+    std::string_view token_id;
+    std::string_view condition_id;
+    ActType type = AT_TRADE;
+    ActSide side = AS_OTHER;
     double usdc_size = 0.0;
     double price = 0.0;
     double size = 0.0;
@@ -268,15 +343,14 @@ struct PageMeta {
 };
 
 static inline PageMeta parse_positions_page(
-    const std::string& json_body,
-    const char* status_hint,
+    std::string_view json_body,
+    PosStatus status_hint,
     double stop_ts, // < 0 means no stop
     std::vector<SlimPos>& out
 ) {
     PageMeta meta;
     if (json_body.empty()) return meta;
     std::string_view sv(json_body);
-    // Parse pagination.has_more (lives near end of payload; check tail first)
     size_t tail_off = sv.size() > 512 ? sv.size() - 512 : 0;
     size_t hm = sv.find("\"has_more\"", tail_off);
     if (hm == std::string_view::npos && tail_off > 0) hm = sv.find("\"has_more\"");
@@ -287,21 +361,7 @@ static inline PageMeta parse_positions_page(
             meta.has_more = (c < sv.size() && sv[c] == 't');
         }
     }
-    out.reserve(out.size() + 128);
-    auto assign_upper = [](std::string& dst, std::string_view v) {
-        dst.resize(v.size());
-        for (size_t i = 0; i < v.size(); ++i) {
-            unsigned char c = static_cast<unsigned char>(v[i]);
-            dst[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : static_cast<char>(c);
-        }
-    };
-    auto assign_lower = [](std::string& dst, std::string_view v) {
-        dst.resize(v.size());
-        for (size_t i = 0; i < v.size(); ++i) {
-            unsigned char c = static_cast<unsigned char>(v[i]);
-            dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c);
-        }
-    };
+    out.reserve(out.size() + 512);
     meta.next_cursor = jscan::parse_data_array(sv, [&](std::string_view b, size_t& p) {
         SlimPos sp;
         sp.status = status_hint;
@@ -322,43 +382,43 @@ static inline PageMeta parse_positions_page(
                         else jscan::skip_val(b, p);
                     } else if (k == "slug") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && 1 >= slug_prio) { sp.event_slug.assign(v.data(), v.size()); slug_prio = 1; }
+                        if (!v.empty() && 1 >= slug_prio) { sp.event_slug = v; slug_prio = 1; }
                     } else if (k == "side") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && sp.outcome_norm.empty()) assign_lower(sp.outcome_norm, v);
+                        if (!v.empty() && sp.outcome_norm.empty()) sp.outcome_norm.assign(v);
                     } else jscan::skip_val(b, p);
                     break;
                 case 5:
                     if (k == "asset") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && 2 >= tok_prio) { sp.token_id.assign(v.data(), v.size()); tok_prio = 2; }
+                        if (!v.empty() && 2 >= tok_prio) { sp.token_id = v; tok_prio = 2; }
                     } else jscan::skip_val(b, p);
                     break;
                 case 6:
                     if (k == "status") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty()) assign_upper(sp.status, v);
+                        if (!v.empty()) sp.status = parse_pos_status(v);
                     } else jscan::skip_val(b, p);
                     break;
                 case 7:
                     if (k == "outcome") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty()) assign_lower(sp.outcome_norm, v);
+                        if (!v.empty()) sp.outcome_norm.assign(v);
                     } else if (k == "eventId") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && sp.event_id.empty()) sp.event_id.assign(v.data(), v.size());
+                        if (!v.empty() && sp.event_id.empty()) sp.event_id = v;
                     } else jscan::skip_val(b, p);
                     break;
                 case 8:
                     if (k == "token_id") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && 3 >= tok_prio) { sp.token_id.assign(v.data(), v.size()); tok_prio = 3; }
+                        if (!v.empty() && 3 >= tok_prio) { sp.token_id = v; tok_prio = 3; }
                     } else if (k == "asset_id") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && 1 >= tok_prio) { sp.token_id.assign(v.data(), v.size()); tok_prio = 1; }
+                        if (!v.empty() && 1 >= tok_prio) { sp.token_id = v; tok_prio = 1; }
                     } else if (k == "event_id") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty()) sp.event_id.assign(v.data(), v.size());
+                        if (!v.empty()) sp.event_id = v;
                     } else if (k == "avgPrice") {
                         if (p < b.size() && b[p] != 'n' && 1 >= ap_prio) { sp.avg_price = jscan::read_num(b, p, 0.0); ap_prio = 1; }
                         else jscan::skip_val(b, p);
@@ -370,7 +430,7 @@ static inline PageMeta parse_positions_page(
                         else jscan::skip_val(b, p);
                     } else if (k == "eventSlug") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && 2 >= slug_prio) { sp.event_slug.assign(v.data(), v.size()); slug_prio = 2; }
+                        if (!v.empty() && 2 >= slug_prio) { sp.event_slug = v; slug_prio = 2; }
                     } else if (k == "timestamp") {
                         ts_ts = parse_epoch_val(b, p);
                     } else jscan::skip_val(b, p);
@@ -378,7 +438,7 @@ static inline PageMeta parse_positions_page(
                 case 10:
                     if (k == "event_slug") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && 3 >= slug_prio) { sp.event_slug.assign(v.data(), v.size()); slug_prio = 3; }
+                        if (!v.empty() && 3 >= slug_prio) { sp.event_slug = v; slug_prio = 3; }
                     } else if (k == "total_size") {
                         if (p < b.size() && b[p] != 'n' && 3 >= ts_prio) { sp.total_size = jscan::read_num(b, p, 0.0); ts_prio = 3; }
                         else jscan::skip_val(b, p);
@@ -391,13 +451,13 @@ static inline PageMeta parse_positions_page(
                 case 11:
                     if (k == "conditionId") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty() && sp.condition_id.empty()) sp.condition_id.assign(v.data(), v.size());
+                        if (!v.empty() && sp.condition_id.empty()) sp.condition_id = v;
                     } else jscan::skip_val(b, p);
                     break;
                 case 12:
                     if (k == "condition_id") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty()) sp.condition_id.assign(v.data(), v.size());
+                        if (!v.empty()) sp.condition_id = v;
                     } else if (k == "realized_pnl") {
                         sp.realized_pnl = jscan::read_num(b, p, 0.0);
                     } else if (k == "current_size") {
@@ -443,7 +503,7 @@ static inline PageMeta parse_positions_page(
             meta.stopped = true;
             return;
         }
-        out.push_back(std::move(sp));
+        out.push_back(sp);
     });
     if (!meta.has_more && !meta.next_cursor.empty()) meta.has_more = true;
     if (meta.raw_count == 0) meta.has_more = false;
@@ -451,7 +511,7 @@ static inline PageMeta parse_positions_page(
 }
 
 static inline PageMeta parse_activity_page(
-    const std::string& json_body,
+    std::string_view json_body,
     double stop_ts,
     std::vector<SlimAct>& out
 ) {
@@ -468,17 +528,10 @@ static inline PageMeta parse_activity_page(
             meta.has_more = (c < sv.size() && sv[c] == 't');
         }
     }
-    out.reserve(out.size() + 256);
-    auto assign_upper = [](std::string& dst, std::string_view v) {
-        dst.resize(v.size());
-        for (size_t i = 0; i < v.size(); ++i) {
-            unsigned char c = static_cast<unsigned char>(v[i]);
-            dst[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : static_cast<char>(c);
-        }
-    };
+    out.reserve(out.size() + 512);
     meta.next_cursor = jscan::parse_data_array(sv, [&](std::string_view b, size_t& p) {
         SlimAct sa;
-        sa.type = "TRADE";
+        sa.type = AT_TRADE;
         bool has_u = false;
         double ts_cr = -1.0;
         while (p < b.size()) {
@@ -493,10 +546,10 @@ static inline PageMeta parse_activity_page(
                 case 4:
                     if (k == "type") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty()) assign_upper(sa.type, v);
+                        if (!v.empty()) sa.type = parse_act_type(v);
                     } else if (k == "side") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        assign_upper(sa.side, v);
+                        sa.side = parse_act_side(v);
                     } else if (k == "size") {
                         sa.size = jscan::read_num(b, p, 0.0);
                     } else jscan::skip_val(b, p);
@@ -505,7 +558,7 @@ static inline PageMeta parse_activity_page(
                     if (k == "price") {
                         sa.price = jscan::read_num(b, p, 0.0);
                     } else if (k == "asset") {
-                        if (sa.token_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.token_id.assign(v.data(), v.size()); }
+                        if (sa.token_id.empty()) sa.token_id = trim_view(jscan::read_str(b, p));
                         else jscan::skip_val(b, p);
                     } else jscan::skip_val(b, p);
                     break;
@@ -515,7 +568,7 @@ static inline PageMeta parse_activity_page(
                     break;
                 case 8:
                     if (k == "token_id" || k == "asset_id") {
-                        if (sa.token_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.token_id.assign(v.data(), v.size()); }
+                        if (sa.token_id.empty()) sa.token_id = trim_view(jscan::read_str(b, p));
                         else jscan::skip_val(b, p);
                     } else jscan::skip_val(b, p);
                     break;
@@ -532,7 +585,7 @@ static inline PageMeta parse_activity_page(
                     break;
                 case 11:
                     if (k == "conditionId") {
-                        if (sa.condition_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.condition_id.assign(v.data(), v.size()); }
+                        if (sa.condition_id.empty()) sa.condition_id = trim_view(jscan::read_str(b, p));
                         else jscan::skip_val(b, p);
                     } else if (k == "amount_usdc" && !has_u) {
                         sa.usdc_size = jscan::read_num(b, p, 0.0); has_u = true;
@@ -540,14 +593,14 @@ static inline PageMeta parse_activity_page(
                     break;
                 case 12:
                     if (k == "condition_id") {
-                        if (sa.condition_id.empty()) { auto v = trim_view(jscan::read_str(b, p)); sa.condition_id.assign(v.data(), v.size()); }
+                        if (sa.condition_id.empty()) sa.condition_id = trim_view(jscan::read_str(b, p));
                         else jscan::skip_val(b, p);
                     } else jscan::skip_val(b, p);
                     break;
                 case 13:
                     if (k == "activity_type") {
                         auto v = trim_view(jscan::read_str(b, p));
-                        if (!v.empty()) assign_upper(sa.type, v);
+                        if (!v.empty()) sa.type = parse_act_type(v);
                     } else jscan::skip_val(b, p);
                     break;
                 default:
@@ -561,7 +614,7 @@ static inline PageMeta parse_activity_page(
             meta.stopped = true;
             return;
         }
-        out.push_back(std::move(sa));
+        out.push_back(sa);
     });
     if (!meta.has_more && !meta.next_cursor.empty()) meta.has_more = true;
     if (meta.raw_count == 0) meta.has_more = false;
@@ -570,23 +623,23 @@ static inline PageMeta parse_activity_page(
 
 static inline int count_unique_markets_30d(const std::vector<SlimPos>& rows, double now_ts) {
     const double cut_30d = now_ts - 30.0 * 86400.0;
-    std::unordered_set<std::string> seen;
+    std::unordered_set<std::string_view> seen;
     seen.reserve(rows.size());
     for (const auto& p : rows) {
-        if (p.status == "OPEN") continue;
+        if (p.status == PS_OPEN) continue;
         if (p.last_event_at > 0.0 && p.last_event_at >= cut_30d) {
-            if (!p.condition_id.empty()) seen.insert("cid:" + p.condition_id);
-            else if (!p.token_id.empty()) seen.insert("tk:" + p.token_id);
+            if (!p.condition_id.empty()) seen.insert(p.condition_id);
+            else if (!p.token_id.empty()) seen.insert(p.token_id);
         }
     }
     return static_cast<int>(seen.size());
 }
 
 struct LedgerRow {
-    std::string status;
-    std::string condition_id;
-    std::string token_id;
-    std::string outcome_norm;
+    PosStatus status = PS_OTHER;
+    std::string_view condition_id;
+    std::string_view token_id;
+    SmallLower outcome_norm;
     std::string event_cluster_id;
     double avg_price = 0.0;
     double total_pnl = 0.0;
@@ -611,38 +664,40 @@ static inline std::vector<LedgerRow> build_ledger(
 ) {
     if (raw_pos.empty()) return {};
 
-    // 1. Dedup by STATUS_PRIORITY on tk:<token_id> else co:<cid>|<outcome>
-    struct DedupEntry { int prio; size_t idx; };
-    std::unordered_map<std::string, DedupEntry> dmap;
+    // 1. Zero-alloc dedup by PosStatus priority on token_id else (condition_id, outcome_norm)
+    struct DedupEntry { uint8_t prio; size_t idx; };
+    std::unordered_map<DedupKey, DedupEntry, DedupKeyHash> dmap;
     dmap.reserve(raw_pos.size() * 2);
     for (size_t i = 0; i < raw_pos.size(); ++i) {
         const auto& p = raw_pos[i];
-        std::string dk = !p.token_id.empty() ? ("tk:" + p.token_id) : ("co:" + p.condition_id + "|" + p.outcome_norm);
-        int pr = status_priority(p.status);
-        auto it = dmap.find(dk);
-        if (it == dmap.end() || pr > it->second.prio) {
-            dmap[dk] = {pr, i};
-        }
+        DedupKey dk = !p.token_id.empty()
+            ? DedupKey{true, p.token_id, {}}
+            : DedupKey{false, p.condition_id, p.outcome_norm.sv()};
+        uint8_t pr = static_cast<uint8_t>(p.status);
+        auto [it, ins] = dmap.emplace(dk, DedupEntry{pr, i});
+        if (!ins && pr > it->second.prio) it->second = {pr, i};
     }
 
-    // 2. Aggregate Activity (BUY by token_id, SELL by token_id, SPLIT/MERGE by condition_id)
+    // 2. Zero-alloc Activity aggregation (string_view keys!)
     struct BuyAgg { double usdc = 0.0; int cnt = 0; double min_ts = -1.0; };
     struct SellAgg { int cnt = 0; double max_ts = -1.0; };
-    std::unordered_map<std::string, BuyAgg> buy_map;
-    std::unordered_map<std::string, SellAgg> sell_map;
-    std::unordered_map<std::string, int> sm_map;
+    std::unordered_map<std::string_view, BuyAgg> buy_map;
+    std::unordered_map<std::string_view, SellAgg> sell_map;
+    std::unordered_map<std::string_view, int> sm_map;
+    buy_map.reserve(raw_act.size() / 2 + 16);
+    sell_map.reserve(raw_act.size() / 4 + 16);
     for (const auto& a : raw_act) {
         double u = (a.usdc_size > 0.0) ? a.usdc_size : (a.price * a.size);
-        if (a.type == "TRADE" && a.side == "BUY" && !a.token_id.empty()) {
+        if (a.type == AT_TRADE && a.side == AS_BUY && !a.token_id.empty()) {
             auto& b = buy_map[a.token_id];
             b.usdc += u;
             b.cnt += 1;
             if (a.timestamp > 0.0 && (b.min_ts < 0.0 || a.timestamp < b.min_ts)) b.min_ts = a.timestamp;
-        } else if (a.type == "TRADE" && a.side == "SELL" && !a.token_id.empty()) {
+        } else if (a.type == AT_TRADE && a.side == AS_SELL && !a.token_id.empty()) {
             auto& s = sell_map[a.token_id];
             s.cnt += 1;
             if (a.timestamp > 0.0 && (s.max_ts < 0.0 || a.timestamp > s.max_ts)) s.max_ts = a.timestamp;
-        } else if ((a.type == "SPLIT" || a.type == "MERGE") && !a.condition_id.empty()) {
+        } else if ((a.type == AT_SPLIT || a.type == AT_MERGE) && !a.condition_id.empty()) {
             sm_map[a.condition_id] += 1;
         }
     }
@@ -660,7 +715,7 @@ static inline std::vector<LedgerRow> build_ledger(
         r.outcome_norm = p.outcome_norm;
         r.avg_price = p.avg_price;
 
-        double upnl = p.has_unrealized ? p.unrealized_pnl : ((p.status == "OPEN") ? (p.current_value - p.entry_cost) : 0.0);
+        double upnl = p.has_unrealized ? p.unrealized_pnl : ((p.status == PS_OPEN) ? (p.current_value - p.entry_cost) : 0.0);
         r.total_pnl = p.realized_pnl + upnl;
 
         double act_buy = 0.0;
@@ -685,7 +740,7 @@ static inline std::vector<LedgerRow> build_ledger(
         double max_ab = std::max(act_buy, pos_c);
         r.true_cost = (max_ab > 0.05) ? max_ab : ((ts_c > 0.05) ? ts_c : imp_c);
 
-        if (!(r.status == "OPEN" || std::fabs(r.total_pnl) > 1e-6 || r.true_cost > 0.01)) continue;
+        if (!(r.status == PS_OPEN || std::fabs(r.total_pnl) > 1e-6 || r.true_cost > 0.01)) continue;
 
         r.first_ts = (first_buy_ts > 0.0) ? first_buy_ts : ((p.first_entry_at > 0.0) ? p.first_entry_at : p.last_event_at);
         r.last_ts = (p.last_event_at > 0.0) ? p.last_event_at : ((last_exit_ts > 0.0) ? last_exit_ts : r.first_ts);
@@ -695,33 +750,45 @@ static inline std::vector<LedgerRow> build_ledger(
         }
 
         if (cut_win > 0.0) {
-            bool keep = (r.status == "OPEN") || (r.last_ts > 0.0 && r.last_ts >= cut_win) || (r.first_ts > 0.0 && r.first_ts >= cut_win);
+            bool keep = (r.status == PS_OPEN) || (r.last_ts > 0.0 && r.last_ts >= cut_win) || (r.first_ts > 0.0 && r.first_ts >= cut_win);
             if (!keep) continue;
         }
 
         r.has_act_match = (r.buy_cnt + r.sell_cnt) > 0;
-        r.is_hold_expiry = (r.status != "OPEN") && (r.sell_cnt == 0) && (sells_complete || r.has_act_match);
+        r.is_hold_expiry = (r.status != PS_OPEN) && (r.sell_cnt == 0) && (sells_complete || r.has_act_match);
 
-        std::string nslug = normalize_event_slug(p.event_slug);
-        if (!p.event_id.empty()) r.event_cluster_id = "ev:" + p.event_id;
-        else if (!nslug.empty()) r.event_cluster_id = "slug:" + nslug;
-        else r.event_cluster_id = "cid:" + p.condition_id;
+        if (!p.event_id.empty()) {
+            r.event_cluster_id.reserve(3 + p.event_id.size());
+            r.event_cluster_id.append("ev:").append(p.event_id);
+        } else {
+            std::string nslug = normalize_event_slug(p.event_slug);
+            if (!nslug.empty()) {
+                r.event_cluster_id.reserve(5 + nslug.size());
+                r.event_cluster_id.append("slug:").append(nslug);
+            } else {
+                r.event_cluster_id.reserve(4 + p.condition_id.size());
+                r.event_cluster_id.append("cid:").append(p.condition_id);
+            }
+        }
 
         rows.push_back(std::move(r));
     }
 
-    // 3. Hedged condition_id detection (true_cost >= HEDGE_MIN_USDC with >= 2 distinct outcomes)
-    std::unordered_map<std::string, std::unordered_set<std::string>> cid_outcomes;
+    // 3. Zero-alloc Hedged condition_id detection (first outcome + two_sided flag; no nested unordered_set!)
+    struct CidOut { std::string_view first; bool two_sided = false; };
+    std::unordered_map<std::string_view, CidOut> cid_outcomes;
+    cid_outcomes.reserve(rows.size());
     for (const auto& r : rows) {
         if (!r.condition_id.empty() && r.true_cost >= HEDGE_MIN_USDC) {
-            cid_outcomes[r.condition_id].insert(r.outcome_norm);
+            auto [it, ins] = cid_outcomes.emplace(r.condition_id, CidOut{r.outcome_norm.sv(), false});
+            if (!ins && it->second.first != r.outcome_norm.sv()) it->second.two_sided = true;
         }
     }
     for (auto& r : rows) {
         bool two_sided = false;
         if (!r.condition_id.empty()) {
             auto it = cid_outcomes.find(r.condition_id);
-            if (it != cid_outcomes.end() && it->second.size() >= 2) two_sided = true;
+            if (it != cid_outcomes.end() && it->second.two_sided) two_sided = true;
         }
         r.is_hedged = two_sided || (r.split_merge_cnt > 0);
     }
@@ -789,18 +856,18 @@ static inline std::pair<double, int> calc_event_z_v932(const std::vector<const L
         bool all_yn = true;
         if (is_weather) {
             for (size_t i : idxs) {
-                if (settled[i]->outcome_norm != "yes" && settled[i]->outcome_norm != "no") { all_yn = false; break; }
+                if (settled[i]->outcome_norm.sv() != "yes" && settled[i]->outcome_norm.sv() != "no") { all_yn = false; break; }
             }
         }
         if (is_weather && all_yn) {
             struct CidD { double s_yes = 0.0, s_no = 0.0, q_num = 0.0, q_den = 0.0; };
-            std::unordered_map<std::string, CidD> cid_data;
+            std::unordered_map<std::string_view, CidD> cid_data;
             bool valid_cids = true;
             for (size_t i : idxs) {
                 if (settled[i]->condition_id.empty()) { valid_cids = false; break; }
                 double c = cost_safe[i], p = p_clip[i], sh = c / p;
                 auto& d = cid_data[settled[i]->condition_id];
-                if (settled[i]->outcome_norm == "yes") { d.s_yes += sh; d.q_num += c * p; }
+                if (settled[i]->outcome_norm.sv() == "yes") { d.s_yes += sh; d.q_num += c * p; }
                 else { d.s_no += sh; d.q_num += c * (1.0 - p); }
                 d.q_den += c;
             }
@@ -850,7 +917,7 @@ static inline EvalResult evaluate_v932(
     std::vector<const LedgerRow*> settled, open_rows;
     settled.reserve(ledger.size());
     for (const auto& r : ledger) {
-        if (r.status == "OPEN") open_rows.push_back(&r);
+        if (r.status == PS_OPEN) open_rows.push_back(&r);
         else settled.push_back(&r);
     }
     if (settled.empty()) { er.flags = "Chưa có vị thế đã đóng"; return er; }
@@ -858,7 +925,7 @@ static inline EvalResult evaluate_v932(
     // 30d recent stats & median size
     const double cut_30d = now_ts - 30.0 * 86400.0;
     std::vector<double> costs_30d, costs_all;
-    std::unordered_set<std::string> m30_keys;
+    std::unordered_set<std::string_view> m30_keys;
     double pnl_30d = 0.0, cost_30d = 0.0;
     int n_30d = 0;
     for (const auto* r : settled) {
@@ -868,8 +935,8 @@ static inline EvalResult evaluate_v932(
             pnl_30d += r->total_pnl;
             cost_30d += r->true_cost;
             ++n_30d;
-            if (!r->condition_id.empty()) m30_keys.insert("cid:" + r->condition_id);
-            else if (!r->token_id.empty()) m30_keys.insert("tk:" + r->token_id);
+            if (!r->condition_id.empty()) m30_keys.insert(r->condition_id);
+            else if (!r->token_id.empty()) m30_keys.insert(r->token_id);
         }
     }
     er.med_pos = (costs_30d.size() >= 10) ? calc_median(costs_30d) : calc_median(costs_all);
@@ -1167,21 +1234,24 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         t1_urls.push_back("https://data-api.polymarket.com/v2/activity?user=" + r.addr + "&limit=100");
         t1_keys.push_back("v932_t1a:" + r.addr);
     }
-    std::vector<std::string> t1_bodies;
-    http.batch_get(t1_urls, t1_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t1_bodies, 180);
+    std::vector<std::shared_ptr<const std::string>> t1_bodies;
+    http.batch_get_shared(t1_urls, t1_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t1_bodies, 180);
 
     struct T1Parsed { std::vector<SlimAct> acts; double last_buy_ts = -1.0; };
     std::vector<T1Parsed> t1_parsed(s1_pass.size());
+    pm_pool().parallel_for(s1_pass.size(), [&](size_t i) {
+        if (!t1_bodies[i]) return;
+        parse_activity_page(*t1_bodies[i], -1.0, t1_parsed[i].acts);
+        double lb_ts = -1.0;
+        for (const auto& a : t1_parsed[i].acts) {
+            if (a.type == AT_TRADE && a.side == AS_BUY && a.timestamp > lb_ts) lb_ts = a.timestamp;
+        }
+        t1_parsed[i].last_buy_ts = lb_ts;
+    });
+
     std::vector<size_t> fb_idx;
     std::vector<std::string> fb_urls, fb_keys;
-
     for (size_t i = 0; i < s1_pass.size(); ++i) {
-        parse_activity_page(t1_bodies[i], -1.0, t1_parsed[i].acts);
-        for (const auto& a : t1_parsed[i].acts) {
-            if (a.type == "TRADE" && a.side == "BUY" && a.timestamp > t1_parsed[i].last_buy_ts) {
-                t1_parsed[i].last_buy_ts = a.timestamp;
-            }
-        }
         bool need_fb = (t1_parsed[i].acts.size() >= 100) &&
             (t1_parsed[i].last_buy_ts < 0.0 || (now_ts - t1_parsed[i].last_buy_ts) / 86400.0 > MAX_INACTIVE_DAYS);
         if (need_fb) {
@@ -1191,28 +1261,31 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         }
     }
     if (!fb_idx.empty()) {
-        std::vector<std::string> fb_bodies;
-        http.batch_get(fb_urls, fb_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, fb_bodies, 180);
-        for (size_t k = 0; k < fb_idx.size(); ++k) {
+        std::vector<std::shared_ptr<const std::string>> fb_bodies;
+        http.batch_get_shared(fb_urls, fb_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, fb_bodies, 180);
+        pm_pool().parallel_for(fb_idx.size(), [&](size_t k) {
+            if (!fb_bodies[k]) return;
             std::vector<SlimAct> eb;
-            parse_activity_page(fb_bodies[k], -1.0, eb);
+            parse_activity_page(*fb_bodies[k], -1.0, eb);
+            double lb_ts = t1_parsed[fb_idx[k]].last_buy_ts;
             for (const auto& a : eb) {
-                if (a.type == "TRADE" && a.side == "BUY" && a.timestamp > t1_parsed[fb_idx[k]].last_buy_ts) {
-                    t1_parsed[fb_idx[k]].last_buy_ts = a.timestamp;
-                }
+                if (a.type == AT_TRADE && a.side == AS_BUY && a.timestamp > lb_ts) lb_ts = a.timestamp;
             }
-        }
+            t1_parsed[fb_idx[k]].last_buy_ts = lb_ts;
+        });
     }
 
     std::vector<LbRec> t1_pass;
+    t1_pass.reserve(s1_pass.size());
     for (size_t i = 0; i < s1_pass.size(); ++i) {
         double lb = t1_parsed[i].last_buy_ts;
         if (lb < 0.0 || (now_ts - lb) / 86400.0 > MAX_INACTIVE_DAYS) continue;
-        std::unordered_map<std::string, int> cid_sells;
+        std::unordered_map<std::string_view, int> cid_sells;
+        cid_sells.reserve(64);
         for (const auto& a : t1_parsed[i].acts) {
-            if (a.type != "TRADE" || a.condition_id.empty()) continue;
+            if (a.type != AT_TRADE || a.condition_id.empty()) continue;
             auto& cnt = cid_sells[a.condition_id];
-            if (a.side == "SELL") ++cnt;
+            if (a.side == AS_SELL) ++cnt;
         }
         if (cid_sells.size() >= 10) {
             int zs = 0;
@@ -1238,58 +1311,80 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
             t2_keys.push_back("v932_t2_" + win_tag + "_" + std::to_string(s) + ":" + r.addr);
         }
     }
-    std::vector<std::string> t2_bodies;
-    http.batch_get(t2_urls, t2_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t2_bodies);
+    std::vector<std::shared_ptr<const std::string>> t2_bodies;
+    http.batch_get_shared(t2_urls, t2_keys, &cache, static_cast<int64_t>(now_ts), sp.streams, t2_bodies);
 
     struct T2State {
         LbRec lb;
-        std::vector<SlimPos> st_rows[4];
         PageMeta st_meta[4];
+        bool passed = false;
         bool rejected = false;
         std::string rej_code;
         std::vector<SlimPos> settled_all;
         std::vector<SlimPos> open_all;
         std::vector<SlimAct> act_all;
+        std::unordered_set<std::string_view> seen_m30;
         bool sells_complete = true;
     };
-    std::vector<T2State> t3_list;
+    std::vector<T2State> t2_states(t1_pass.size());
+    const double cut_30d = now_ts - 30.0 * 86400.0;
 
-    for (size_t i = 0; i < t1_pass.size(); ++i) {
-        T2State st;
+    // Parse all 4 statuses per wallet + dedup + 30d bot cap in parallel across all cores!
+    pm_pool().parallel_for(t1_pass.size(), [&](size_t i) {
+        auto& st = t2_states[i];
         st.lb = t1_pass[i];
+        std::vector<SlimPos> st_rows[4];
         bool any_more = false;
-        std::unordered_map<std::string, std::pair<int, const SlimPos*>> dmap;
         for (int s = 0; s < 4; ++s) {
             double st_stop = (s == 0) ? stop_ts : -1.0;
-            st.st_meta[s] = parse_positions_page(t2_bodies[i * 4 + s], SETTLED_STATUSES[s], st_stop, st.st_rows[s]);
-            if (st.st_meta[s].has_more && !st.st_meta[s].stopped && !st.st_meta[s].next_cursor.empty()) any_more = true;
-        }
-        for (int s = 0; s < 4; ++s) {
-            int pr = status_priority(SETTLED_STATUSES[s]);
-            for (const auto& p : st.st_rows[s]) {
-                std::string dk = !p.token_id.empty() ? ("tk:" + p.token_id) : ("co:" + p.condition_id + "|" + p.outcome_norm);
-                auto it = dmap.find(dk);
-                if (it == dmap.end() || pr > it->second.first) dmap[dk] = {pr, &p};
+            const auto& bp = t2_bodies[i * 4 + s];
+            if (bp && !bp->empty()) {
+                st.st_meta[s] = parse_positions_page(*bp, SETTLED_STATUS_ENUM[s], st_stop, st_rows[s]);
+                if (st.st_meta[s].has_more && !st.st_meta[s].stopped && !st.st_meta[s].next_cursor.empty()) any_more = true;
             }
         }
-        std::vector<SlimPos> uniq;
-        uniq.reserve(dmap.size());
+        size_t tot_st = 0;
+        for (int s = 0; s < 4; ++s) tot_st += st_rows[s].size();
+
+        std::unordered_map<DedupKey, std::pair<uint8_t, const SlimPos*>, DedupKeyHash> dmap;
+        dmap.reserve(tot_st * 2 + 16);
+        for (int s = 0; s < 4; ++s) {
+            uint8_t pr = static_cast<uint8_t>(SETTLED_STATUS_ENUM[s]);
+            for (const auto& p : st_rows[s]) {
+                DedupKey dk = !p.token_id.empty()
+                    ? DedupKey{true, p.token_id, {}}
+                    : DedupKey{false, p.condition_id, p.outcome_norm.sv()};
+                auto [it, ins] = dmap.emplace(dk, std::pair<uint8_t, const SlimPos*>{pr, &p});
+                if (!ins && pr > it->second.first) it->second = {pr, &p};
+            }
+        }
+        std::unordered_set<std::string_view> m30_u;
+        m30_u.reserve(dmap.size());
         double net_pnl = 0.0;
         for (const auto& [k, prp] : dmap) {
-            uniq.push_back(*prp.second);
-            net_pnl += prp.second->realized_pnl + (prp.second->has_unrealized ? prp.second->unrealized_pnl : 0.0);
+            const SlimPos* p = prp.second;
+            net_pnl += p->realized_pnl + (p->has_unrealized ? p->unrealized_pnl : 0.0);
+            if (p->status != PS_OPEN && p->last_event_at > 0.0 && p->last_event_at >= cut_30d) {
+                if (!p->condition_id.empty()) m30_u.insert(p->condition_id);
+                else if (!p->token_id.empty()) m30_u.insert(p->token_id);
+            }
         }
-        if (count_unique_markets_30d(uniq, now_ts) > MAX_MARKETS_30D) continue;
-        if (!any_more && static_cast<int>(uniq.size()) < MIN_MARKETS) continue;
-        if (!any_more && net_pnl <= 0.0) continue;
-        size_t tot_st = 0;
-        for (int s = 0; s < 4; ++s) tot_st += st.st_rows[s].size();
+        if (static_cast<int>(m30_u.size()) > MAX_MARKETS_30D) return;
+        if (!any_more && static_cast<int>(dmap.size()) < MIN_MARKETS) return;
+        if (!any_more && net_pnl <= 0.0) return;
+
+        st.passed = true;
         st.settled_all.reserve(tot_st);
+        st.seen_m30 = std::move(m30_u);
         for (int s = 0; s < 4; ++s) {
-            for (auto& r : st.st_rows[s]) st.settled_all.push_back(std::move(r));
-            st.st_rows[s].clear();
+            for (auto& r : st_rows[s]) st.settled_all.push_back(r);
         }
-        t3_list.push_back(std::move(st));
+    });
+
+    std::vector<T2State> t3_list;
+    t3_list.reserve(t1_pass.size());
+    for (auto& st : t2_states) {
+        if (st.passed) t3_list.push_back(std::move(st));
     }
     const int drop_t2 = static_cast<int>(t1_pass.size()) - static_cast<int>(t3_list.size());
 
@@ -1339,7 +1434,6 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         }
     };
 
-    // Seed all pending settled pages first; any wallet that already finished Stage 3 starts OPEN/ACTIVITY immediately!
     for (size_t i = 0; i < t3_list.size(); ++i) {
         auto& w = t3_list[i];
         if (w.rejected) continue;
@@ -1365,65 +1459,105 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         }
     }
 
-    http.stream_run(init_jobs, &cache, static_cast<int64_t>(now_ts), sp.streams,
-        [&](int64_t tag, std::string&& body, bool ok, std::function<void(Http2Reactor::StreamJob)> enqueue) {
-            const size_t wi = static_cast<size_t>(tag >> 4);
-            const int kind = static_cast<int>(tag & 0xF);
-            auto& w = t3_list[wi];
-            if (w.rejected) return;
+    std::vector<std::shared_ptr<const std::string>> stage4_keep_alive;
+    stage4_keep_alive.reserve(t3_list.size() * 12);
+    struct ParsedHit {
+        PageMeta pm;
+        std::vector<SlimPos> pos;
+        std::vector<SlimAct> act;
+    };
 
-            if (kind < 4) {
-                pw[wi].settled_pending--;
-                if (ok && !body.empty()) {
-                    std::vector<SlimPos> more;
+    http.stream_run_shared(init_jobs, &cache, static_cast<int64_t>(now_ts), sp.streams,
+        [&](std::vector<Http2Reactor::StreamHit>& hits, std::function<void(Http2Reactor::StreamJob)> enqueue) {
+            std::vector<ParsedHit> parsed(hits.size());
+            // Parse the entire wave of pages in parallel across all physical cores!
+            pm_pool().parallel_for(hits.size(), [&](size_t idx) {
+                const auto& h = hits[idx];
+                const size_t wi = static_cast<size_t>(h.tag >> 4);
+                const int kind = static_cast<int>(h.tag & 0xF);
+                if (t3_list[wi].rejected || !h.ok || !h.body || h.body->empty()) return;
+                if (kind < 4) {
                     double st_stop = (kind == 0) ? stop_ts : -1.0;
-                    w.st_meta[kind] = parse_positions_page(body, SETTLED_STATUSES[kind], st_stop, more);
-                    w.settled_all.insert(w.settled_all.end(), more.begin(), more.end());
-                    if (count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) {
-                        w.rejected = true; w.rej_code = "BOT_30D"; return;
-                    }
-                    if (static_cast<int>(w.settled_all.size()) > MAX_MARKETS_WINDOW) {
-                        w.rejected = true; w.rej_code = "WINDOW_CAP"; return;
-                    }
-                    auto& m = w.st_meta[kind];
-                    if (m.has_more && !m.stopped && !m.next_cursor.empty()) {
-                        if (pw[wi].settled_pg[kind] >= 9) {
-                            w.rejected = true; w.rej_code = "WINDOW_CAP"; return;
-                        }
-                        pw[wi].settled_pg[kind]++;
-                        pw[wi].settled_pending++;
-                        std::string u = "https://data-api.polymarket.com/v2/positions?user=" + w.lb.addr +
-                                        "&status=" + std::string(SETTLED_STATUSES[kind]);
-                        if (kind == 0) u += "&sort_by=TIMESTAMP&sort_direction=DESC";
-                        u += "&cursor=" + http.url_encode(m.next_cursor);
-                        std::string key = "v932_t3p_" + win_tag + "_" + std::to_string(kind) + "_" +
-                                          std::to_string(pw[wi].settled_pg[kind]) + ":" + w.lb.addr + ":" + fnv1a64_hex(m.next_cursor);
-                        enqueue(Http2Reactor::StreamJob{u, key, -1, tag});
-                        return;
-                    }
-                }
-                if (pw[wi].settled_pending == 0) {
-                    if (count_unique_markets_30d(w.settled_all, now_ts) > MAX_MARKETS_30D) {
-                        w.rejected = true; w.rej_code = "BOT_30D"; return;
-                    }
-                    start_act_streams(wi, enqueue);
-                }
-            } else {
-                const int sk_off = kind - SK_OPEN;
-                pw[wi].act_pg[sk_off]++;
-                if (!ok || body.empty()) return;
-                PageMeta pm;
-                if (sk_off == 0) {
-                    pm = parse_positions_page(body, "OPEN", -1.0, w.open_all);
+                    parsed[idx].pm = parse_positions_page(*h.body, SETTLED_STATUS_ENUM[kind], st_stop, parsed[idx].pos);
+                } else if (kind == SK_OPEN) {
+                    parsed[idx].pm = parse_positions_page(*h.body, PS_OPEN, -1.0, parsed[idx].pos);
                 } else {
-                    pm = parse_activity_page(body, stop_ts, w.act_all);
+                    parsed[idx].pm = parse_activity_page(*h.body, stop_ts, parsed[idx].act);
                 }
-                bool cont = pm.has_more && !pm.stopped && !pm.next_cursor.empty() && pm.next_cursor != pw[wi].act_cur[sk_off];
-                if (cont && pw[wi].act_pg[sk_off] < pw[wi].act_max[sk_off]) {
-                    pw[wi].act_cur[sk_off] = pm.next_cursor;
-                    enqueue(make_act_job(wi, sk_off));
-                } else if (sk_off == 1 && cont) {
-                    w.sells_complete = false;
+            });
+
+            // Pin JSON buffers so zero-copy string_views remain valid through Stage 5
+            for (auto& h : hits) if (h.body) stage4_keep_alive.push_back(h.body);
+            for (size_t idx = 0; idx < hits.size(); ++idx) {
+                const auto& h = hits[idx];
+                const size_t wi = static_cast<size_t>(h.tag >> 4);
+                const int kind = static_cast<int>(h.tag & 0xF);
+                auto& w = t3_list[wi];
+                if (w.rejected) continue;
+
+                if (kind < 4) {
+                    pw[wi].settled_pending--;
+                    if (h.ok && h.body && !h.body->empty()) {
+                        w.st_meta[kind] = std::move(parsed[idx].pm);
+                        auto& more = parsed[idx].pos;
+                        w.settled_all.reserve(w.settled_all.size() + more.size());
+                        for (const auto& r : more) {
+                            if (r.status != PS_OPEN && r.last_event_at > 0.0 && r.last_event_at >= cut_30d) {
+                                if (!r.condition_id.empty()) w.seen_m30.insert(r.condition_id);
+                                else if (!r.token_id.empty()) w.seen_m30.insert(r.token_id);
+                            }
+                            w.settled_all.push_back(r);
+                        }
+                        if (static_cast<int>(w.seen_m30.size()) > MAX_MARKETS_30D) {
+                            w.rejected = true; w.rej_code = "BOT_30D"; continue;
+                        }
+                        if (static_cast<int>(w.settled_all.size()) > MAX_MARKETS_WINDOW) {
+                            w.rejected = true; w.rej_code = "WINDOW_CAP"; continue;
+                        }
+                        auto& m = w.st_meta[kind];
+                        if (m.has_more && !m.stopped && !m.next_cursor.empty()) {
+                            if (pw[wi].settled_pg[kind] >= 9) {
+                                w.rejected = true; w.rej_code = "WINDOW_CAP"; continue;
+                            }
+                            pw[wi].settled_pg[kind]++;
+                            pw[wi].settled_pending++;
+                            std::string u = "https://data-api.polymarket.com/v2/positions?user=" + w.lb.addr +
+                                            "&status=" + std::string(SETTLED_STATUSES[kind]);
+                            if (kind == 0) u += "&sort_by=TIMESTAMP&sort_direction=DESC";
+                            u += "&cursor=" + http.url_encode(m.next_cursor);
+                            std::string key = "v932_t3p_" + win_tag + "_" + std::to_string(kind) + "_" +
+                                              std::to_string(pw[wi].settled_pg[kind]) + ":" + w.lb.addr + ":" + fnv1a64_hex(m.next_cursor);
+                            enqueue(Http2Reactor::StreamJob{u, key, -1, h.tag});
+                            continue;
+                        }
+                    }
+                    if (pw[wi].settled_pending == 0) {
+                        if (static_cast<int>(w.seen_m30.size()) > MAX_MARKETS_30D) {
+                            w.rejected = true; w.rej_code = "BOT_30D"; continue;
+                        }
+                        start_act_streams(wi, enqueue);
+                    }
+                } else {
+                    const int sk_off = kind - SK_OPEN;
+                    pw[wi].act_pg[sk_off]++;
+                    if (!h.ok || !h.body || h.body->empty()) continue;
+                    const auto& pm = parsed[idx].pm;
+                    if (sk_off == 0) {
+                        auto& more = parsed[idx].pos;
+                        w.open_all.reserve(w.open_all.size() + more.size());
+                        for (auto& r : more) w.open_all.push_back(std::move(r));
+                    } else {
+                        auto& more = parsed[idx].act;
+                        w.act_all.reserve(w.act_all.size() + more.size());
+                        for (auto& r : more) w.act_all.push_back(std::move(r));
+                    }
+                    bool cont = pm.has_more && !pm.stopped && !pm.next_cursor.empty() && pm.next_cursor != pw[wi].act_cur[sk_off];
+                    if (cont && pw[wi].act_pg[sk_off] < pw[wi].act_max[sk_off]) {
+                        pw[wi].act_cur[sk_off] = pm.next_cursor;
+                        enqueue(make_act_job(wi, sk_off));
+                    } else if (sk_off == 1 && cont) {
+                        w.sells_complete = false;
+                    }
                 }
             }
         });
@@ -1434,25 +1568,35 @@ static inline void run_scan_v932(const ScanParams& sp, Http2Reactor& http, TwoLa
         EvalResult ev;
         bool rejected = false;
         std::string rej_code;
+        bool valid = false;
     };
-    std::vector<CandOut> cands, all_t3;
-    for (auto& w : t3_list) {
+    std::vector<CandOut> eval_slots(t3_list.size());
+    // Evaluate all T3 wallets in parallel across all cores!
+    pm_pool().parallel_for(t3_list.size(), [&](size_t i) {
+        auto& w = t3_list[i];
         if (w.rejected) {
-            if (dump_all_t3) all_t3.push_back({w.lb, EvalResult{}, true, w.rej_code});
-            continue;
+            eval_slots[i] = {w.lb, EvalResult{}, true, w.rej_code, true};
+            return;
         }
         std::vector<SlimPos> full_pos = std::move(w.settled_all);
         full_pos.reserve(full_pos.size() + w.open_all.size());
         for (auto& op : w.open_all) full_pos.push_back(std::move(op));
         if (count_unique_markets_30d(full_pos, now_ts) > MAX_MARKETS_30D) {
-            if (dump_all_t3) all_t3.push_back({w.lb, EvalResult{}, true, "BOT_30D"});
-            continue;
+            eval_slots[i] = {w.lb, EvalResult{}, true, "BOT_30D", true};
+            return;
         }
         auto ledger = build_ledger(full_pos, w.act_all, w.sells_complete, sp.window_days, now_ts);
         bool w_weather = is_weather || (w.lb.primary_market == "WEATHER");
         EvalResult ev = evaluate_v932(ledger, w_weather, emax_z, w.sells_complete, now_ts);
-        if (dump_all_t3) all_t3.push_back({w.lb, ev, false, ""});
-        if (ev.gates >= 3) cands.push_back({w.lb, ev, false, ""});
+        eval_slots[i] = {w.lb, std::move(ev), false, "", true};
+    });
+
+    std::vector<CandOut> cands, all_t3;
+    cands.reserve(t3_list.size());
+    for (auto& slot : eval_slots) {
+        if (!slot.valid) continue;
+        if (dump_all_t3) all_t3.push_back(slot);
+        if (!slot.rejected && slot.ev.gates >= 3) cands.push_back(std::move(slot));
     }
 
     std::sort(cands.begin(), cands.end(), [](const CandOut& a, const CandOut& b) {

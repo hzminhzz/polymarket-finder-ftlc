@@ -2,14 +2,18 @@
 #include <dlfcn.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -18,6 +22,121 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// Persistent lock-free work-stealing thread pool (all physical cores, zero per-call allocs)
+struct WorkerPool {
+    using Trampoline = void(*)(void*, size_t);
+    std::vector<std::thread> workers;
+    std::mutex mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    Trampoline cur_fn = nullptr;
+    void* cur_ctx = nullptr;
+    size_t cur_n = 0;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<size_t> generation{0};
+    std::atomic<size_t> active_workers{0};
+    std::atomic<bool> stop{false};
+
+    explicit WorkerPool(unsigned hw = 0) {
+        if (hw == 0) hw = std::thread::hardware_concurrency();
+        if (hw < 1) hw = 1;
+        if (hw > 16) hw = 16;
+        const unsigned n_bg = (hw > 1) ? (hw - 1) : 0;
+        workers.reserve(n_bg);
+        for (unsigned i = 0; i < n_bg; ++i) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~WorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop.store(true, std::memory_order_release);
+        }
+        cv_work.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void worker_loop() {
+        size_t my_gen = 0;
+        for (;;) {
+            // Brief spin (~20us) to catch back-to-back Stage 2/3/4 waves without kernel futex latency
+            int spin = 0;
+            while (generation.load(std::memory_order_acquire) == my_gen && !stop.load(std::memory_order_relaxed) && spin < 2000) {
+                ++spin;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+                __builtin_ia32_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+            if (generation.load(std::memory_order_acquire) == my_gen && !stop.load(std::memory_order_relaxed)) {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_work.wait(lk, [&]() { return stop.load(std::memory_order_relaxed) || generation.load(std::memory_order_acquire) != my_gen; });
+            }
+            if (stop.load(std::memory_order_relaxed)) return;
+            my_gen = generation.load(std::memory_order_acquire);
+            Trampoline fn = cur_fn;
+            void* ctx = cur_ctx;
+            size_t n = cur_n;
+            for (;;) {
+                size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n) break;
+                fn(ctx, i);
+            }
+            if (active_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(mtx);
+                cv_done.notify_one();
+            }
+        }
+    }
+
+    template <class Fn>
+    void parallel_for(size_t n, Fn&& fn) {
+        if (n == 0) return;
+        if (n == 1 || workers.empty()) {
+            for (size_t i = 0; i < n; ++i) fn(i);
+            return;
+        }
+        auto tramp = [](void* p, size_t idx) { (*static_cast<Fn*>(p))(idx); };
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            cur_fn = tramp;
+            cur_ctx = &fn;
+            cur_n = n;
+            next_idx.store(0, std::memory_order_relaxed);
+            active_workers.store(workers.size(), std::memory_order_release);
+            generation.fetch_add(1, std::memory_order_release);
+        }
+        cv_work.notify_all();
+        for (;;) {
+            size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n) break;
+            fn(i);
+        }
+        int spin = 0;
+        while (active_workers.load(std::memory_order_acquire) != 0 && spin < 4000) {
+            ++spin;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        if (active_workers.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]() { return active_workers.load(std::memory_order_acquire) == 0; });
+        }
+    }
+};
+
+static inline WorkerPool& pm_pool() {
+    static WorkerPool pool;
+    return pool;
+}
 
 #ifdef PM_PORTABLE_CXX
 #include "pm_win_compat.hpp"
@@ -304,6 +423,8 @@ struct DynLibs {
         return ::sqlite3_bind_blob(static_cast<::sqlite3_stmt*>(stmt), i, b, n, d);
     }
     static int sqlite3_step(void* stmt) { return ::sqlite3_step(static_cast<::sqlite3_stmt*>(stmt)); }
+    static int sqlite3_reset(void* stmt) { return ::sqlite3_reset(static_cast<::sqlite3_stmt*>(stmt)); }
+    static int sqlite3_clear_bindings(void* stmt) { return ::sqlite3_clear_bindings(static_cast<::sqlite3_stmt*>(stmt)); }
     static int sqlite3_finalize(void* stmt) { return ::sqlite3_finalize(static_cast<::sqlite3_stmt*>(stmt)); }
     static int64_t sqlite3_column_int64(void* stmt, int i) { return ::sqlite3_column_int64(static_cast<::sqlite3_stmt*>(stmt), i); }
     static const void* sqlite3_column_blob(void* stmt, int i) { return ::sqlite3_column_blob(static_cast<::sqlite3_stmt*>(stmt), i); }
@@ -357,6 +478,8 @@ struct DynLibs {
     int (*sqlite3_bind_int64)(void*, int, int64_t) = nullptr;
     int (*sqlite3_bind_blob)(void*, int, const void*, int, void(*)(void*)) = nullptr;
     int (*sqlite3_step)(void*) = nullptr;
+    int (*sqlite3_reset)(void*) = nullptr;
+    int (*sqlite3_clear_bindings)(void*) = nullptr;
     int (*sqlite3_finalize)(void*) = nullptr;
     int64_t (*sqlite3_column_int64)(void*, int) = nullptr;
     const void* (*sqlite3_column_blob)(void*, int) = nullptr;
@@ -403,6 +526,8 @@ struct DynLibs {
         LOAD(lsql, sqlite3_bind_int64);
         LOAD(lsql, sqlite3_bind_blob);
         LOAD(lsql, sqlite3_step);
+        LOAD(lsql, sqlite3_reset);
+        LOAD(lsql, sqlite3_clear_bindings);
         LOAD(lsql, sqlite3_finalize);
         LOAD(lsql, sqlite3_column_int64);
         LOAD(lsql, sqlite3_column_blob);
@@ -425,15 +550,23 @@ struct DynLibs {
 struct TwoLayerCache {
     DynLibs* lib = nullptr;
     void* db = nullptr;
+    void* stmt_get = nullptr;
+    void* stmt_put = nullptr;
     int64_t ttl_sec = ENGINE_CFG.cache_ttl_sec;
-    static constexpr size_t MAX_RAM_ENTRIES = 2500;
-    static constexpr size_t MAX_RAM_BYTES = 160u * 1024u * 1024u;
-    struct RamEntry { int64_t ts; std::string raw; }; // uncompressed hot RAM cache: zero zlib on warm hits!
+    bool disable_ram = false;
+    static constexpr size_t MAX_RAM_ENTRIES = 4096;
+    static constexpr size_t MAX_RAM_BYTES = 384u * 1024u * 1024u;
+    struct RamEntry { int64_t ts; std::shared_ptr<const std::string> raw; };
     std::unordered_map<std::string, RamEntry> ram;
     size_t ram_bytes = 0;
 
+    // Reusable contiguous compressed-blob slab (0 per-blob heap allocs during batch SQLite reads)
+    std::vector<unsigned char> comp_slab;
+
+
     bool open(DynLibs* l, const std::string& path) {
         lib = l;
+        disable_ram = (std::getenv("PM_NO_RAM_CACHE") != nullptr);
         ram.reserve(1024);
         if (lib->sqlite3_open(path.c_str(), &db) != 0) {
             std::fprintf(stderr, "[cache] sqlite3_open failed for path: %s\n", path.c_str());
@@ -443,9 +576,15 @@ struct TwoLayerCache {
         lib->sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA cache_size=-32768;", nullptr, nullptr, nullptr);
         lib->sqlite3_exec(db, wallet_cache_v11::sql_create, nullptr, nullptr, nullptr);
         lib->sqlite3_exec(db, scan_runs_v11::sql_create, nullptr, nullptr, nullptr);
+        lib->sqlite3_prepare_v2(db, "SELECT ts, data FROM wallet_cache_v11 WHERE k = ?", -1, &stmt_get, nullptr);
+        lib->sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO wallet_cache_v11(k, ts, data) VALUES(?, ?, ?)", -1, &stmt_put, nullptr);
         return true;
     }
-    ~TwoLayerCache() { if (db && lib) lib->sqlite3_close(db); }
+    ~TwoLayerCache() {
+        if (stmt_get && lib) lib->sqlite3_finalize(stmt_get);
+        if (stmt_put && lib) lib->sqlite3_finalize(stmt_put);
+        if (db && lib) lib->sqlite3_close(db);
+    }
 
     bool decompress_blob(const void* blob, size_t blen, std::string& out) const {
         if (!blob || blen <= 4) return false;
@@ -462,84 +601,197 @@ struct TwoLayerCache {
         return false;
     }
 
-    void ram_put(const std::string& key, int64_t ts, std::string raw) {
+    void ram_put_shared(const std::string& key, int64_t ts, std::shared_ptr<const std::string> raw) {
+        if (disable_ram || !raw) return;
+        const size_t sz = raw->size();
         auto existing = ram.find(key);
         if (existing != ram.end()) {
-            ram_bytes -= existing->second.raw.size();
-            ram_bytes += raw.size();
+            ram_bytes -= existing->second.raw->size();
+            ram_bytes += sz;
             existing->second.ts = ts;
             existing->second.raw = std::move(raw);
             return;
         }
-        while (ram.size() >= MAX_RAM_ENTRIES || (ram_bytes + raw.size() > MAX_RAM_BYTES && !ram.empty())) {
+        while (ram.size() >= MAX_RAM_ENTRIES || (ram_bytes + sz > MAX_RAM_BYTES && !ram.empty())) {
             auto it = ram.begin();
             for (int k = 0; k < 256 && it != ram.end(); ++k) {
-                ram_bytes -= it->second.raw.size();
+                ram_bytes -= it->second.raw->size();
                 it = ram.erase(it);
-                if (ram.size() < MAX_RAM_ENTRIES && ram_bytes + raw.size() <= MAX_RAM_BYTES) break;
+                if (ram.size() < MAX_RAM_ENTRIES && ram_bytes + sz <= MAX_RAM_BYTES) break;
             }
         }
-        ram_bytes += raw.size();
+        ram_bytes += sz;
         ram.emplace(key, RamEntry{ts, std::move(raw)});
     }
 
-    bool get(const std::string& key, int64_t now_ts, std::string& out, int64_t custom_ttl = -1) {
+    bool get_shared(const std::string& key, int64_t now_ts, std::shared_ptr<const std::string>& out, int64_t custom_ttl = -1) {
         const int64_t eff_ttl = (custom_ttl > 0) ? custom_ttl : ttl_sec;
-        auto it = ram.find(key);
-        if (it != ram.end()) {
-            if (now_ts - it->second.ts <= eff_ttl) {
-                out = it->second.raw;
-                return true;
+        if (!disable_ram) {
+            auto it = ram.find(key);
+            if (it != ram.end()) {
+                if (now_ts - it->second.ts <= eff_ttl) {
+                    out = it->second.raw;
+                    return true;
+                }
+                ram_bytes -= it->second.raw->size();
+                ram.erase(it);
             }
-            ram_bytes -= it->second.raw.size();
-            ram.erase(it);
         }
-        if (!db) return false;
-        void* stmt = nullptr;
-        if (lib->sqlite3_prepare_v2(db, "SELECT ts, data FROM wallet_cache_v11 WHERE k = ?", -1, &stmt, nullptr) != 0) return false;
-        lib->sqlite3_bind_text(stmt, 1, key.c_str(), static_cast<int>(key.size()), nullptr);
+        if (!db || !stmt_get) return false;
+        lib->sqlite3_reset(stmt_get);
+        lib->sqlite3_clear_bindings(stmt_get);
+        lib->sqlite3_bind_text(stmt_get, 1, key.c_str(), static_cast<int>(key.size()), nullptr);
         bool ok = false;
-        if (lib->sqlite3_step(stmt) == 100) {
-            int64_t ts = lib->sqlite3_column_int64(stmt, 0);
+        if (lib->sqlite3_step(stmt_get) == 100) {
+            int64_t ts = lib->sqlite3_column_int64(stmt_get, 0);
             if (now_ts - ts <= eff_ttl) {
-                const void* blob = lib->sqlite3_column_blob(stmt, 1);
-                int blen = lib->sqlite3_column_bytes(stmt, 1);
-                if (blob && blen > 4 && decompress_blob(blob, static_cast<size_t>(blen), out)) {
-                    ram_put(key, ts, out);
-                    ok = true;
+                const void* blob = lib->sqlite3_column_blob(stmt_get, 1);
+                int blen = lib->sqlite3_column_bytes(stmt_get, 1);
+                if (blob && blen > 4) {
+                    auto sp = std::make_shared<std::string>();
+                    if (decompress_blob(blob, static_cast<size_t>(blen), *sp)) {
+                        out = sp;
+                        ram_put_shared(key, ts, std::move(sp));
+                        ok = true;
+                    }
                 }
             }
         }
-        lib->sqlite3_finalize(stmt);
+        lib->sqlite3_reset(stmt_get);
         return ok;
+    }
+
+    // Batch lookup: 1-pass persistent-stmt SQLite fetch of compressed blobs + 8-core parallel zlib inflate!
+    void batch_get_shared(
+        const std::vector<std::string>& keys,
+        int64_t now_ts,
+        std::vector<std::shared_ptr<const std::string>>& out,
+        const std::vector<int64_t>* per_key_ttl = nullptr,
+        int64_t default_ttl = -1
+    ) {
+        const size_t N = keys.size();
+        out.assign(N, {});
+        if (N == 0) return;
+
+        struct PendingBlob {
+            size_t idx;
+            int64_t ts;
+            size_t off;
+            size_t len;
+            uint32_t raw_len;
+            std::shared_ptr<std::string> dec;
+        };
+        std::vector<PendingBlob> pending;
+        pending.reserve(N);
+        comp_slab.clear();
+
+        for (size_t i = 0; i < N; ++i) {
+            const auto& key = keys[i];
+            if (key.empty()) continue;
+            const int64_t c_ttl = (per_key_ttl && i < per_key_ttl->size()) ? (*per_key_ttl)[i] : default_ttl;
+            const int64_t eff_ttl = (c_ttl > 0) ? c_ttl : ttl_sec;
+            if (!disable_ram) {
+                auto it = ram.find(key);
+                if (it != ram.end()) {
+                    if (now_ts - it->second.ts <= eff_ttl) {
+                        out[i] = it->second.raw;
+                        continue;
+                    }
+                    ram_bytes -= it->second.raw->size();
+                    ram.erase(it);
+                }
+            }
+            if (!db || !stmt_get) continue;
+            lib->sqlite3_reset(stmt_get);
+            lib->sqlite3_clear_bindings(stmt_get);
+            lib->sqlite3_bind_text(stmt_get, 1, key.c_str(), static_cast<int>(key.size()), nullptr);
+            if (lib->sqlite3_step(stmt_get) == 100) {
+                int64_t ts = lib->sqlite3_column_int64(stmt_get, 0);
+                if (now_ts - ts <= eff_ttl) {
+                    const void* blob = lib->sqlite3_column_blob(stmt_get, 1);
+                    int blen = lib->sqlite3_column_bytes(stmt_get, 1);
+                    if (blob && blen > 4) {
+                        size_t off = comp_slab.size();
+                        comp_slab.resize(off + static_cast<size_t>(blen));
+                        std::memcpy(comp_slab.data() + off, blob, static_cast<size_t>(blen));
+                        uint32_t rlen = 0;
+                        std::memcpy(&rlen, blob, 4);
+                        pending.push_back(PendingBlob{i, ts, off, static_cast<size_t>(blen), rlen, {}});
+                    }
+                }
+            }
+            lib->sqlite3_reset(stmt_get);
+        }
+
+        if (pending.empty()) return;
+
+        // Sort largest blobs first (LPT scheduling) so straggler 1MB pages start immediately on core 0!
+        if (pending.size() > 2) {
+            std::sort(pending.begin(), pending.end(), [](const PendingBlob& a, const PendingBlob& b) {
+                return a.raw_len > b.raw_len;
+            });
+        }
+
+        // Decompress all fetched blobs in parallel across all physical cores using recycled buffers!
+        const unsigned char* slab_ptr = comp_slab.data();
+        pm_pool().parallel_for(pending.size(), [&](size_t k) {
+            auto& pb = pending[k];
+            auto sp = std::make_shared<std::string>();
+            if (decompress_blob(slab_ptr + pb.off, pb.len, *sp)) {
+                pb.dec = std::move(sp);
+            }
+        });
+
+        for (auto& pb : pending) {
+            if (pb.dec) {
+                out[pb.idx] = pb.dec;
+                ram_put_shared(keys[pb.idx], pb.ts, std::move(pb.dec));
+            }
+        }
+    }
+
+    bool get(const std::string& key, int64_t now_ts, std::string& out, int64_t custom_ttl = -1) {
+        std::shared_ptr<const std::string> sp;
+        if (!get_shared(key, now_ts, sp, custom_ttl) || !sp) return false;
+        out = *sp;
+        return true;
     }
 
     void put_batch(const std::vector<std::pair<std::string, std::string>>& items, int64_t now_ts) {
         if (items.empty()) return;
-        if (db) lib->sqlite3_exec(db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
-        std::vector<unsigned char> buf;
-        for (const auto& [k, v] : items) {
-            ram_put(k, now_ts, v);
-            if (!db) continue;
-            unsigned long bound = lib->compressBound(static_cast<unsigned long>(v.size()));
-            buf.resize(4 + bound);
-            uint32_t raw_len = static_cast<uint32_t>(v.size());
-            std::memcpy(buf.data(), &raw_len, 4);
-            unsigned long comp_len = bound;
-            if (lib->compress2(buf.data() + 4, &comp_len,
-                               reinterpret_cast<const unsigned char*>(v.data()), static_cast<unsigned long>(v.size()), 1) == 0) {
-                size_t total = 4 + comp_len;
-                void* stmt = nullptr;
-                if (lib->sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO wallet_cache_v11(k, ts, data) VALUES(?, ?, ?)", -1, &stmt, nullptr) == 0) {
-                    lib->sqlite3_bind_text(stmt, 1, k.c_str(), static_cast<int>(k.size()), nullptr);
-                    lib->sqlite3_bind_int64(stmt, 2, now_ts);
-                    lib->sqlite3_bind_blob(stmt, 3, buf.data(), static_cast<int>(total), nullptr);
-                    lib->sqlite3_step(stmt);
-                    lib->sqlite3_finalize(stmt);
+        std::vector<std::vector<unsigned char>> comp_bufs(items.size());
+        if (db && stmt_put) {
+            pm_pool().parallel_for(items.size(), [&](size_t i) {
+                const auto& v = items[i].second;
+                unsigned long bound = lib->compressBound(static_cast<unsigned long>(v.size()));
+                std::vector<unsigned char> buf(4 + bound);
+                uint32_t raw_len = static_cast<uint32_t>(v.size());
+                std::memcpy(buf.data(), &raw_len, 4);
+                unsigned long comp_len = bound;
+                if (lib->compress2(buf.data() + 4, &comp_len,
+                                   reinterpret_cast<const unsigned char*>(v.data()), static_cast<unsigned long>(v.size()), 1) == 0) {
+                    buf.resize(4 + comp_len);
+                    comp_bufs[i] = std::move(buf);
+                }
+            });
+            lib->sqlite3_exec(db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto& [k, v] = items[i];
+                if (!disable_ram) ram_put_shared(k, now_ts, std::make_shared<std::string>(v));
+                if (!comp_bufs[i].empty()) {
+                    lib->sqlite3_reset(stmt_put);
+                    lib->sqlite3_clear_bindings(stmt_put);
+                    lib->sqlite3_bind_text(stmt_put, 1, k.c_str(), static_cast<int>(k.size()), nullptr);
+                    lib->sqlite3_bind_int64(stmt_put, 2, now_ts);
+                    lib->sqlite3_bind_blob(stmt_put, 3, comp_bufs[i].data(), static_cast<int>(comp_bufs[i].size()), nullptr);
+                    lib->sqlite3_step(stmt_put);
+                    lib->sqlite3_reset(stmt_put);
                 }
             }
+            lib->sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        } else if (!disable_ram) {
+            for (const auto& [k, v] : items) ram_put_shared(k, now_ts, std::make_shared<std::string>(v));
         }
-        if (db) lib->sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
     }
 
     int64_t count() {
@@ -1020,6 +1272,241 @@ struct Http2Reactor {
         if (cache && !to_cache.empty()) cache->put_batch(to_cache, now_ts);
         for (StreamJob* p : owned) delete p;
     }
+
+    // Zero-copy, parallel-inflate batch_get returning shared_ptr<const string>
+    void batch_get_shared(
+        const std::vector<std::string>& urls,
+        const std::vector<std::string>& cache_keys,
+        TwoLayerCache* cache,
+        int64_t now_ts,
+        int max_inflight,
+        std::vector<std::shared_ptr<const std::string>>& out_bodies,
+        int64_t custom_ttl = -1
+    ) {
+        const size_t N = urls.size();
+        out_bodies.assign(N, {});
+        if (N == 0) return;
+        if (cache && !cache_keys.empty()) {
+            cache->batch_get_shared(cache_keys, now_ts, out_bodies, nullptr, custom_ttl);
+        }
+        std::vector<size_t> miss_idx;
+        miss_idx.reserve(N);
+        for (size_t i = 0; i < N; ++i) {
+            if (out_bodies[i]) ++cache_hits;
+            else miss_idx.push_back(i);
+        }
+        if (miss_idx.empty()) return;
+
+        std::vector<std::string> m_urls, m_keys, m_bodies;
+        m_urls.reserve(miss_idx.size());
+        m_keys.reserve(miss_idx.size());
+        for (size_t i : miss_idx) {
+            m_urls.push_back(urls[i]);
+            m_keys.push_back(cache_keys.empty() ? std::string{} : cache_keys[i]);
+        }
+        batch_get(m_urls, m_keys, cache, now_ts, max_inflight, m_bodies, custom_ttl);
+        for (size_t k = 0; k < miss_idx.size(); ++k) {
+            if (!m_bodies[k].empty()) {
+                out_bodies[miss_idx[k]] = std::make_shared<std::string>(std::move(m_bodies[k]));
+            }
+        }
+    }
+
+    struct StreamHit {
+        int64_t tag = 0;
+        std::shared_ptr<const std::string> body;
+        bool ok = false;
+    };
+
+    // Wave-batched zero-copy streaming driver:
+    // Resolves cached waves via parallel 8-core zlib inflate and delivers full hit waves
+    // so callers can parse all hit pages in parallel across all cores!
+    void stream_run_shared(
+        const std::vector<StreamJob>& initial_jobs,
+        TwoLayerCache* cache,
+        int64_t now_ts,
+        int max_inflight,
+        const std::function<void(std::vector<StreamHit>& hits, std::function<void(StreamJob)>)>& on_wave
+    ) {
+        if (initial_jobs.empty()) return;
+        const int conc = std::max(4, max_inflight);
+        std::vector<StreamJob*> owned;
+        owned.reserve(initial_jobs.size() * 4);
+        std::vector<StreamJob*> net_queue;
+        net_queue.reserve(initial_jobs.size() * 2);
+        std::vector<std::pair<std::string, std::string>> to_cache;
+        to_cache.reserve(initial_jobs.size() * 2);
+
+        std::vector<StreamJob> pending_lookup;
+        pending_lookup.reserve(initial_jobs.size() * 2);
+        for (const auto& j : initial_jobs) pending_lookup.push_back(j);
+
+        std::function<void(StreamJob)> enqueue = [&](StreamJob j) {
+            pending_lookup.push_back(std::move(j));
+        };
+
+        auto drain_cached_waves = [&]() {
+            while (!pending_lookup.empty()) {
+                std::vector<StreamJob> batch = std::move(pending_lookup);
+                pending_lookup.clear();
+                std::vector<std::string> keys;
+                std::vector<int64_t> ttls;
+                keys.reserve(batch.size());
+                ttls.reserve(batch.size());
+                for (const auto& j : batch) {
+                    keys.push_back(j.cache_key);
+                    ttls.push_back(j.ttl);
+                }
+                std::vector<std::shared_ptr<const std::string>> bodies;
+                if (cache) cache->batch_get_shared(keys, now_ts, bodies, &ttls, -1);
+                else bodies.assign(batch.size(), {});
+
+                std::vector<StreamHit> hits;
+                hits.reserve(batch.size());
+                for (size_t i = 0; i < batch.size(); ++i) {
+                    if (bodies[i]) {
+                        ++cache_hits;
+                        hits.push_back(StreamHit{batch[i].tag, std::move(bodies[i]), true});
+                    } else {
+                        StreamJob* p = new StreamJob(std::move(batch[i]));
+                        owned.push_back(p);
+                        net_queue.push_back(p);
+                    }
+                }
+                if (!hits.empty()) {
+                    on_wave(hits, enqueue);
+                }
+            }
+        };
+
+        drain_cached_waves();
+        if (net_queue.empty()) {
+            for (StreamJob* p : owned) delete p;
+            return;
+        }
+
+        std::vector<void*> handle_pool;
+        handle_pool.reserve(conc);
+        for (int i = 0; i < conc; ++i) handle_pool.push_back(lib->curl_easy_init());
+
+        auto configure = [&](void* h, StreamJob* st) {
+            st->body.clear();
+            st->http_code = 0;
+            st->retry_after_ms = 0;
+            st->t_start = std::chrono::steady_clock::now();
+            lib->curl_easy_setopt_ptr(h, 10002, st->url.c_str());
+            lib->curl_easy_setopt_ptr(h, 20011, (void*)PM_CB(curl_write_cb));
+            lib->curl_easy_setopt_ptr(h, 10001, &st->body);
+            lib->curl_easy_setopt_ptr(h, 20079, (void*)PM_CB(curl_header_cb));
+            lib->curl_easy_setopt_ptr(h, 10029, &st->retry_after_ms);
+            lib->curl_easy_setopt_ptr(h, 10103, st);
+            if (hdrs) lib->curl_easy_setopt_ptr(h, 10023, hdrs);
+            if (!lib->win_proxy.empty()) lib->curl_easy_setopt_ptr(h, 10004, lib->win_proxy.c_str());
+            lib->curl_easy_setopt_long(h, 84, 4L);
+            lib->curl_easy_setopt_ptr(h, 10102, "");
+            lib->curl_easy_setopt_ptr(h, 10018, "PolymarketFinder/12.3");
+            lib->curl_easy_setopt_long(h, 156, static_cast<long>(ENGINE_CFG.connect_timeout_ms));
+            lib->curl_easy_setopt_long(h, 155, static_cast<long>(ENGINE_CFG.request_timeout_ms));
+            lib->curl_easy_setopt_long(h, 99, 1L);
+            lib->curl_easy_setopt_long(h, 237, 0L);
+            lib->curl_easy_setopt_long(h, 213, 1L);
+        };
+
+        size_t q_head = 0;
+        int active = 0;
+        int cur_limit = conc;
+        int ok_streak = 0;
+        double ewma_lat_ms = 250.0;
+        auto pause_until = std::chrono::steady_clock::now();
+
+        auto pump = [&]() {
+            auto now = std::chrono::steady_clock::now();
+            if (now < pause_until) return;
+            while (q_head < net_queue.size() && !handle_pool.empty() && active < cur_limit) {
+                StreamJob* st = net_queue[q_head++];
+                void* h = handle_pool.back();
+                handle_pool.pop_back();
+                st->easy = h;
+                configure(h, st);
+                lib->curl_multi_add_handle(multi, h);
+                ++http_calls;
+                ++active;
+            }
+        };
+
+        pump();
+        while (active > 0 || q_head < net_queue.size() || !pending_lookup.empty()) {
+            drain_cached_waves();
+            if (active == 0 && q_head < net_queue.size()) {
+                auto now = std::chrono::steady_clock::now();
+                if (now < pause_until) {
+                    std::this_thread::sleep_for(std::min(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(pause_until - now),
+                        std::chrono::milliseconds(50)));
+                }
+                pump();
+            }
+            int still_running = 0;
+            lib->curl_multi_perform(multi, &still_running);
+            int msgs_left = 0;
+            std::vector<StreamHit> net_hits;
+            while (CurlMsg* msg = lib->curl_multi_info_read(multi, &msgs_left)) {
+                if (msg->msg == 1) {
+                    void* h = msg->easy_handle;
+                    StreamJob* st = nullptr;
+                    lib->curl_easy_getinfo_ptr(h, 0x100000 + 21, &st);
+                    long code = 0;
+                    lib->curl_easy_getinfo_ptr(h, 0x200000 + 2, &code);
+                    lib->curl_multi_remove_handle(multi, h);
+                    handle_pool.push_back(h);
+                    --active;
+                    if (!st) continue;
+                    st->http_code = code;
+                    double lat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
+                    ewma_lat_ms = 0.85 * ewma_lat_ms + 0.15 * lat_ms;
+                    if (msg->data.result == 0 && code == 200) {
+                        ++ok_streak;
+                        if (ok_streak >= 16 && cur_limit < conc && ewma_lat_ms < 800.0) {
+                            cur_limit = std::min(conc, cur_limit + 2);
+                            ok_streak = 0;
+                        }
+                        if (cache && !st->cache_key.empty() && !st->body.empty()) {
+                            to_cache.emplace_back(st->cache_key, st->body);
+                        }
+                        auto sp = std::make_shared<std::string>(std::move(st->body));
+                        net_hits.push_back(StreamHit{st->tag, std::move(sp), true});
+                    } else if ((code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || msg->data.result != 0) && st->retries < 4) {
+                        if (code == 429) {
+                            ++rate_429;
+                            ok_streak = 0;
+                            cur_limit = std::max(8, (cur_limit * 2) / 3);
+                            int backoff_ms = st->retry_after_ms > 0
+                                ? st->retry_after_ms
+                                : (300 + st->retries * 350);
+                            pause_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(backoff_ms);
+                        }
+                        ++st->retries;
+                        net_queue.push_back(st);
+                    } else {
+                        net_hits.push_back(StreamHit{st->tag, nullptr, false});
+                    }
+                }
+            }
+            if (!net_hits.empty()) {
+                on_wave(net_hits, enqueue);
+            }
+            drain_cached_waves();
+            pump();
+            if (active > 0) {
+                int numfds = 0;
+                lib->curl_multi_poll(multi, nullptr, 0, 20, &numfds);
+            }
+        }
+
+        for (void* h : handle_pool) lib->curl_easy_cleanup(h);
+        if (cache && !to_cache.empty()) cache->put_batch(to_cache, now_ts);
+        for (StreamJob* p : owned) delete p;
+    }
 };
 
 // ============================================================================
@@ -1040,6 +1527,18 @@ static inline std::string_view read_str(std::string_view s, size_t& p) {
     if (p >= n || d[p] != '"') return {};
     ++p;
     const size_t st = p;
+    // Fast inline scan for short strings (JSON keys are 4-15 bytes; avoids PLT memchr call overhead!)
+    size_t fast_end = (st + 24 < n) ? (st + 24) : n;
+    while (p < fast_end) {
+        char c = d[p];
+        if (c == '"') {
+            std::string_view res(d + st, p - st);
+            ++p;
+            return res;
+        }
+        if (c == '\\') break;
+        ++p;
+    }
     while (p < n) {
         const void* q = std::memchr(d + p, '"', n - p);
         if (!q) { p = n; return {}; }
@@ -1061,9 +1560,9 @@ static inline std::string_view read_str(std::string_view s, size_t& p) {
 }
 
 static inline void skip_val(std::string_view s, size_t& p) {
-    skip_ws(s, p);
     const char* d = s.data();
     const size_t n = s.size();
+    while (p < n && static_cast<unsigned char>(d[p]) <= ' ') ++p;
     if (p >= n) return;
     char c = d[p];
     if (c == '"') { read_str(s, p); return; }
@@ -1082,9 +1581,10 @@ static inline void skip_val(std::string_view s, size_t& p) {
         }
         return;
     }
+    // Fast scalar scan for numbers/true/false/null
     while (p < n) {
-        char ch = d[p];
-        if (ch == ',' || ch == '}' || ch == ']' || static_cast<unsigned char>(ch) <= ' ') break;
+        unsigned char ch = static_cast<unsigned char>(d[p]);
+        if (ch == ',' || ch == '}' || ch == ']' || ch <= ' ') break;
         ++p;
     }
 }

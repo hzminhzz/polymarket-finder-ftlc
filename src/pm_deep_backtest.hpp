@@ -79,12 +79,12 @@ static void run_deep_analyze(
     for (int pg = 0; pg < 3; ++pg) {
         std::string url = "https://data-api.polymarket.com/v2/activity?user=" + addr + "&limit=500";
         if (!cursor.empty()) url += "&cursor=" + http.url_encode(cursor);
-        std::vector<std::string> bodies;
+        std::vector<std::shared_ptr<const std::string>> bodies;
         std::string ckey = "deep_act_p" + std::to_string(pg) + ":" + addr + ":" + (cursor.size() > 12 ? cursor.substr(0, 12) : cursor);
-        http.batch_get({url}, {ckey}, &cache, now_ts, 4, bodies);
-        if (bodies.empty() || bodies[0].empty()) break;
+        http.batch_get_shared({url}, {ckey}, &cache, now_ts, 4, bodies);
+        if (bodies.empty() || !bodies[0] || bodies[0]->empty()) break;
         int cnt = 0;
-        std::string nc = jscan::parse_data_array(bodies[0], [&](std::string_view b, size_t& p) {
+        std::string nc = jscan::parse_data_array(*bodies[0], [&](std::string_view b, size_t& p) {
             DeepEvent ev;
             while (p < b.size()) {
                 jscan::skip_ws(b, p);
@@ -94,17 +94,40 @@ static void run_deep_analyze(
                 jscan::skip_ws(b, p);
                 if (p < b.size() && b[p] == ':') ++p;
                 jscan::skip_ws(b, p);
-                if (k == "timestamp") ev.ts = static_cast<int64_t>(jscan::read_num(b, p));
-                else if (k == "type") ev.type = std::string(jscan::read_str(b, p));
-                else if (k == "side") ev.side = std::string(jscan::read_str(b, p));
-                else if (k == "condition_id") ev.cid = std::string(jscan::read_str(b, p));
-                else if (k == "token_id" || k == "asset") ev.token_id = std::string(jscan::read_str(b, p));
-                else if (k == "title") ev.title = std::string(jscan::read_str(b, p));
-                else if (k == "transaction_hash") ev.tx_hash = std::string(jscan::read_str(b, p));
-                else if (k == "size") ev.size = jscan::read_num(b, p);
-                else if (k == "usdc_size") ev.usdc = jscan::read_num(b, p);
-                else if (k == "price") ev.price = jscan::read_num(b, p);
-                else jscan::skip_val(b, p);
+                switch (k.size()) {
+                    case 4:
+                        if (k == "type") { auto v = jscan::read_str(b, p); ev.type.assign(v.data(), v.size()); }
+                        else if (k == "side") { auto v = jscan::read_str(b, p); ev.side.assign(v.data(), v.size()); }
+                        else if (k == "size") ev.size = jscan::read_num(b, p);
+                        else jscan::skip_val(b, p);
+                        break;
+                    case 5:
+                        if (k == "price") ev.price = jscan::read_num(b, p);
+                        else if (k == "asset") { auto v = jscan::read_str(b, p); ev.token_id.assign(v.data(), v.size()); }
+                        else if (k == "title") { auto v = jscan::read_str(b, p); ev.title.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                        break;
+                    case 8:
+                        if (k == "token_id") { auto v = jscan::read_str(b, p); ev.token_id.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                        break;
+                    case 9:
+                        if (k == "timestamp") ev.ts = static_cast<int64_t>(jscan::read_num(b, p));
+                        else if (k == "usdc_size") ev.usdc = jscan::read_num(b, p);
+                        else jscan::skip_val(b, p);
+                        break;
+                    case 12:
+                        if (k == "condition_id") { auto v = jscan::read_str(b, p); ev.cid.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                        break;
+                    case 16:
+                        if (k == "transaction_hash") { auto v = jscan::read_str(b, p); ev.tx_hash.assign(v.data(), v.size()); }
+                        else jscan::skip_val(b, p);
+                        break;
+                    default:
+                        jscan::skip_val(b, p);
+                        break;
+                }
             }
             if (ev.price <= 0.0 && ev.size > 1e-6 && ev.usdc > 0.0) ev.price = ev.usdc / ev.size;
             if (ev.usdc <= 0.0 && ev.size > 0.0 && ev.price > 0.0) ev.usdc = ev.size * ev.price;
@@ -120,14 +143,14 @@ static void run_deep_analyze(
         "https://data-api.polymarket.com/v2/positions?user=" + addr + "&status=OPEN&limit=200"
     };
     std::vector<std::string> pos_keys = { "deep_rlost:" + addr, "deep_open:" + addr };
-    std::vector<std::string> pos_bodies;
-    http.batch_get(pos_urls, pos_keys, &cache, now_ts, 4, pos_bodies);
+    std::vector<std::shared_ptr<const std::string>> pos_bodies;
+    http.batch_get_shared(pos_urls, pos_keys, &cache, now_ts, 4, pos_bodies);
 
     double ghost_loss_usd = 0.0;
     int ghost_loss_cnt = 0;
     std::unordered_map<std::string, double> cur_token_px;
-    if (pos_bodies.size() >= 1 && !pos_bodies[0].empty()) {
-        jscan::parse_data_array(pos_bodies[0], [&](std::string_view b, size_t& p) {
+    if (pos_bodies.size() >= 1 && pos_bodies[0] && !pos_bodies[0]->empty()) {
+        jscan::parse_data_array(*pos_bodies[0], [&](std::string_view b, size_t& p) {
             double cost = 0.0, sz = 0.0, ap = 0.0;
             std::string tok;
             while (p < b.size()) {
@@ -149,8 +172,8 @@ static void run_deep_analyze(
             if (!tok.empty()) cur_token_px[tok] = 0.0;
         });
     }
-    if (pos_bodies.size() >= 2 && !pos_bodies[1].empty()) {
-        jscan::parse_data_array(pos_bodies[1], [&](std::string_view b, size_t& p) {
+    if (pos_bodies.size() >= 2 && pos_bodies[1] && !pos_bodies[1]->empty()) {
+        jscan::parse_data_array(*pos_bodies[1], [&](std::string_view b, size_t& p) {
             double cp = -1.0;
             std::string tok;
             while (p < b.size()) {
@@ -205,15 +228,17 @@ static void run_deep_analyze(
         wave_urls.push_back("https://data-api.polymarket.com/v2/trades?condition=" + top_cids[i].second + "&taker_only=false&limit=500");
         wave_keys.push_back("ctrd500:" + top_cids[i].second);
     }
-    std::vector<std::string> wave_bodies;
-    http.batch_get(wave_urls, wave_keys, &cache, now_ts, 24, wave_bodies);
+    std::vector<std::shared_ptr<const std::string>> wave_bodies;
+    http.batch_get_shared(wave_urls, wave_keys, &cache, now_ts, 24, wave_bodies);
 
-    // Parse price curves
-    std::unordered_map<std::string, std::vector<PricePt>> curves;
-    for (size_t i = 0; i < n_tok && i < wave_bodies.size(); ++i) {
-        if (wave_bodies[i].empty()) continue;
-        std::vector<PricePt> pts;
-        jscan::parse_data_array(wave_bodies[i], [&](std::string_view b, size_t& p) {
+    // Parse price curves in parallel across all cores!
+    const size_t n_curves = std::min(n_tok, wave_bodies.size());
+    std::vector<std::vector<PricePt>> curve_vec(n_curves);
+    pm_pool().parallel_for(n_curves, [&](size_t i) {
+        if (!wave_bodies[i] || wave_bodies[i]->empty()) return;
+        auto& pts = curve_vec[i];
+        pts.reserve(256);
+        jscan::parse_data_array(*wave_bodies[i], [&](std::string_view b, size_t& p) {
             int64_t ts = 0;
             double px = -1.0;
             while (p < b.size()) {
@@ -224,16 +249,20 @@ static void run_deep_analyze(
                 jscan::skip_ws(b, p);
                 if (p < b.size() && b[p] == ':') ++p;
                 jscan::skip_ws(b, p);
-                if (k == "timestamp" || k == "t") ts = static_cast<int64_t>(jscan::read_num(b, p));
-                else if (k == "price" || k == "p") px = jscan::read_num(b, p, -1.0);
+                if (k == "t" || k == "timestamp") ts = static_cast<int64_t>(jscan::read_num(b, p));
+                else if (k == "p" || k == "price") px = jscan::read_num(b, p, -1.0);
                 else jscan::skip_val(b, p);
             }
             if (ts > 0 && px >= 0.0) pts.push_back({ts, px});
         });
         if (!pts.empty()) {
             std::sort(pts.begin(), pts.end(), [](const PricePt& a, const PricePt& b) { return a.ts < b.ts; });
-            curves[top_toks[i].second] = std::move(pts);
         }
+    });
+    std::unordered_map<std::string, std::vector<PricePt>> curves;
+    curves.reserve(n_curves * 2 + 4);
+    for (size_t i = 0; i < n_curves; ++i) {
+        if (!curve_vec[i].empty()) curves[top_toks[i].second] = std::move(curve_vec[i]);
     }
 
     // ==================== EVENT-DRIVEN LEDGER REPLAY & ENTRY DNA ====================
@@ -504,9 +533,10 @@ static void run_deep_analyze(
 
     for (size_t i = 0; i < n_cid && (n_tok + i) < wave_bodies.size(); ++i) {
         const std::string& cid = top_cids[i].second;
-        const std::string& body = wave_bodies[n_tok + i];
+        const auto& bp = wave_bodies[n_tok + i];
         auto tit = target_by_cid.find(cid);
-        if (body.empty() || tit == target_by_cid.end()) continue;
+        if (!bp || bp->empty() || tit == target_by_cid.end()) continue;
+        const std::string& body = *bp;
         const auto& tfills = tit->second;
         jscan::parse_data_array(body, [&](std::string_view b, size_t& p) {
             std::string pw, side, nm;
